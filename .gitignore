@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Build artifacts (unbundled intermediate caches)
+.vite/
+*.tsbuildinfo
+
+# Local data & env
+.env
+.env.local
+data/
+*.db
+*.sqlite
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

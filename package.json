@@ -1,0 +1,73 @@
+{
+  "name": "dsh-conversation-flow",
+  "version": "0.1.0",
+  "description": "Visual flowchart canvas plugin for DeepSeek Harness (DSH) — organize, group, annotate, and connect conversations across long-running tasks.",
+  "icon": "assets/logo.svg",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/maxyu1904/dsh-conversation-flow",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/maxyu1904/dsh-conversation-flow.git"
+  },
+  "main": "./lib/index.js",
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "harness",
+    "dsh",
+    "dsh-plugin",
+    "canvas",
+    "flowchart",
+    "workflow",
+    "sessions"
+  ],
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./client/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./icon": "./assets/logo.svg"
+  },
+  "files": [
+    "lib",
+    "client",
+    "assets/logo.svg",
+    "cordis.patch.yml",
+    "LICENSE",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "esbuild": "^0.25.4",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "typescript": "^5.8.3"
+  }
+}

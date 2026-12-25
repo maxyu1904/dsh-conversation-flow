@@ -1,0 +1,4 @@
+# DeepSeek Harness bundle patch: mounts Conversation Flow into the profile stack.
+- insert:
+    - id: conversation-flow
+      name: 'dsh-conversation-flow'
