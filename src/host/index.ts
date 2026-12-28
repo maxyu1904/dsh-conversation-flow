@@ -498,6 +498,40 @@ export function apply(ctx: CordisContextLike, config?: PluginConfig): void {
           res.end();
         },
       });
+
+      // Rename a DSH session title directly from the canvas
+      register({
+        kind: 'exact',
+        path: '/conversation-flow/sessions/rename',
+        handler: async (req, res) => {
+          if (req.method !== 'POST' && req.method !== 'PUT') {
+            res.writeHead(405, { allow: 'POST, PUT' });
+            res.end();
+            return;
+          }
+          const controller = hostCtx.get<SessionControllerService>('sessionController');
+          if (!controller || typeof controller.rename !== 'function') {
+            sendJson(res, 503, { ok: false, error: 'sessionController.rename unavailable' });
+            return;
+          }
+          try {
+            const body = (await readJsonBody(req)) as { sessionId?: string; title?: string };
+            const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+            const title = typeof body?.title === 'string' ? body.title.trim() : '';
+            if (!sessionId || !title) {
+              sendJson(res, 400, { ok: false, error: 'sessionId and non-empty title are required' });
+              return;
+            }
+            await controller.rename({ sessionId, title });
+            sendJson(res, 200, { ok: true, sessionId, title });
+          } catch (err: unknown) {
+            sendJson(res, 500, {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        },
+      });
     } catch (err) {
       for (const dispose of disposers.splice(0).reverse()) {
         try {

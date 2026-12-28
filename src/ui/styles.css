@@ -450,7 +450,6 @@
   top: 0;
   left: 0;
   transform-origin: 0 0;
-  will-change: transform;
 }
 
 /* Group Frame (外框) */
@@ -563,6 +562,16 @@
   flex-direction: column;
   cursor: grab;
   transition: box-shadow 0.14s, border-color 0.14s;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: geometricPrecision;
+}
+
+.cf-node-custom {
+  border-style: dashed;
+}
+
+.cf-node-custom.cf-node-selected {
+  border-style: solid;
 }
 
 .cf-node:hover {
@@ -633,6 +642,103 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.cf-node-remark {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--cf-text-secondary);
+  background: var(--cf-bg-tertiary);
+  padding: 3px 6px;
+  border-radius: 5px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+  cursor: text;
+}
+
+.cf-node-custom-body {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--cf-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: hidden;
+  flex: 1;
+  cursor: text;
+}
+
+.cf-node-remark-placeholder {
+  font-size: 11px;
+  color: var(--cf-text-tertiary);
+  opacity: 0;
+  cursor: text;
+  padding: 2px 4px;
+  border-radius: 4px;
+  transition: opacity 0.14s, background 0.12s;
+}
+
+.cf-node:hover .cf-node-remark-placeholder,
+.cf-node-selected .cf-node-remark-placeholder {
+  opacity: 0.85;
+}
+
+.cf-node-remark-placeholder:hover {
+  background: var(--cf-bg-tertiary);
+  color: var(--cf-text-secondary);
+}
+
+.cf-node-inline-textarea {
+  width: 100%;
+  min-height: 44px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--cf-accent);
+  background: var(--cf-bg);
+  font-size: 11.5px;
+  line-height: 1.4;
+  resize: none;
+  outline: none;
+}
+
+.cf-custom-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+  flex-shrink: 0;
+}
+
+.cf-node-resize {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  padding: 2px;
+  opacity: 0;
+  transition: opacity 0.14s;
+  z-index: 5;
+}
+
+.cf-node:hover .cf-node-resize,
+.cf-node-selected .cf-node-resize {
+  opacity: 0.75;
+}
+
+.cf-node-resize:hover {
+  opacity: 1 !important;
 }
 
 .cf-node-footer {
