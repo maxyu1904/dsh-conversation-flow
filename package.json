@@ -1,6 +1,6 @@
 {
   "name": "dsh-conversation-flow",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Visual flowchart canvas plugin for DeepSeek Harness (DSH) — organize, group, annotate, and connect conversations across long-running tasks.",
   "icon": "assets/logo.svg",
   "type": "module",

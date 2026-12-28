@@ -7,6 +7,8 @@ import {
   Columns,
   DownloadCloud,
   ExternalLink,
+  FilePlus2,
+  FileText,
   FolderPlus,
   Hand,
   Layers,
@@ -22,7 +24,8 @@ import {
   Ungroup,
 } from 'lucide-react';
 import {
-  getDisplayTitle,
+  getNodeDisplayInfo,
+  isCustomNode,
   type Canvas,
   type CanvasEdge,
   type CanvasFrame,
@@ -62,7 +65,13 @@ interface FlowCanvasProps {
   onSelect: (sel: SelectionState) => void;
   onViewportCommit: (vp: CanvasViewport) => void;
   onCommitCanvas: (updater: (c: Canvas) => Canvas, pushHistory?: boolean) => void;
+  onRenameSessionTitle: (sessionId: string, newTitle: string) => void;
   onUpdateNoteText: (sessionId: string, noteText: string) => void;
+  onUpdateCustomNode: (
+    nodeId: string,
+    patch: Partial<Pick<CanvasNode, 'title' | 'content' | 'color' | 'status' | 'width' | 'height'>>,
+  ) => void;
+  onCreateCustomNodeAt: (worldX: number, worldY: number) => void;
   onOpenSession: (sessionId: string) => void;
   onWrapSelectedNodes: () => void;
   onWrapNodeIds: (nodeIds: string[]) => void;
@@ -105,6 +114,17 @@ type ContextMenuState =
 
 const PORTS: PortSide[] = ['top', 'right', 'bottom', 'left'];
 
+/** Snap zoom & translation to crisp pixel/decimal values so Chromium re-rasterizes sharp fonts */
+function crispViewport(vp: CanvasViewport): CanvasViewport {
+  let zoom = Math.round(Math.max(0.2, Math.min(2.5, vp.zoom)) * 100) / 100;
+  if (Math.abs(zoom - 1) <= 0.02) zoom = 1;
+  return {
+    x: Math.round(vp.x),
+    y: Math.round(vp.y),
+    zoom,
+  };
+}
+
 export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   canvas,
   viewportVersion,
@@ -115,7 +135,10 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   onSelect,
   onViewportCommit,
   onCommitCanvas,
+  onRenameSessionTitle,
   onUpdateNoteText,
+  onUpdateCustomNode,
+  onCreateCustomNodeAt,
   onOpenSession,
   onWrapSelectedNodes,
   onWrapNodeIds,
@@ -134,8 +157,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   onFitView,
   containerRef,
 }) => {
-  // Default to Hand (Pan) mode: left-drag on empty space pans, scroll wheel zooms!
-  // Hold Shift + drag (or switch to Select mode) to box-select multiple cards!
   const [mode, setMode] = useState<CanvasInteractionMode>('pan');
   const [spacePressed, setSpacePressed] = useState(false);
   const [shiftPressed, setShiftPressed] = useState(false);
@@ -148,17 +169,18 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   );
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
-  // Local viewport state avoids re-rendering App/Sidebar/Inspector or writing storage during 60fps pan/zoom!
-  const [liveViewport, setLiveViewport] = useState<CanvasViewport>(canvas.viewport);
-  const viewportRef = useRef<CanvasViewport>(canvas.viewport);
+  const [liveViewport, setLiveViewport] = useState<CanvasViewport>(() =>
+    crispViewport(canvas.viewport),
+  );
+  const viewportRef = useRef<CanvasViewport>(crispViewport(canvas.viewport));
   const commitTimerRef = useRef<number | null>(null);
   const rafViewportRef = useRef<number | null>(null);
   const pendingViewportRef = useRef<CanvasViewport | null>(null);
 
-  // Sync local viewport when canvas changes or programmatic FitView/Focus/AutoLayout fires
   useEffect(() => {
-    viewportRef.current = canvas.viewport;
-    setLiveViewport(canvas.viewport);
+    const snapped = crispViewport(canvas.viewport);
+    viewportRef.current = snapped;
+    setLiveViewport(snapped);
   }, [canvas.id, viewportVersion]);
 
   const scheduleViewportCommit = useCallback(
@@ -168,11 +190,11 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
         commitTimerRef.current = null;
       }
       if (immediate) {
-        onViewportCommit(vp);
+        onViewportCommit(crispViewport(vp));
       } else {
         commitTimerRef.current = window.setTimeout(() => {
           commitTimerRef.current = null;
-          onViewportCommit(viewportRef.current);
+          onViewportCommit(crispViewport(viewportRef.current));
         }, 320);
       }
     },
@@ -180,8 +202,9 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   );
 
   const updateLiveViewport = useCallback((vp: CanvasViewport) => {
-    viewportRef.current = vp;
-    pendingViewportRef.current = vp;
+    const snapped = crispViewport(vp);
+    viewportRef.current = snapped;
+    pendingViewportRef.current = snapped;
     if (rafViewportRef.current === null) {
       rafViewportRef.current = window.requestAnimationFrame(() => {
         rafViewportRef.current = null;
@@ -199,7 +222,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     };
   }, []);
 
-  // Live drag offsets kept local for 60fps node/frame dragging
   const [draggingNodeOffsets, setDraggingNodeOffsets] = useState<Record<string, Point>>({});
   const [draggingFrameOffset, setDraggingFrameOffset] = useState<{
     frameId: string;
@@ -211,10 +233,18 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     width: number;
     height: number;
   } | null>(null);
+  const [resizingNode, setResizingNode] = useState<{
+    nodeId: string;
+    width: number;
+    height: number;
+  } | null>(null);
 
-  // Inline editors
-  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
-  const [editingNodeDraft, setEditingNodeDraft] = useState('');
+  // Separate inline editors: title vs remark/content!
+  const [editingTitleNodeId, setEditingTitleNodeId] = useState<string | null>(null);
+  const [editingTitleDraft, setEditingTitleDraft] = useState('');
+  const [editingRemarkNodeId, setEditingRemarkNodeId] = useState<string | null>(null);
+  const [editingRemarkDraft, setEditingRemarkDraft] = useState('');
+
   const [editingFrameId, setEditingFrameId] = useState<string | null>(null);
   const [editingFrameDraft, setEditingFrameDraft] = useState('');
   const [editingEdge, setEditingEdge] = useState<{
@@ -240,7 +270,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     [containerRef],
   );
 
-  // Track modifier keys & H/V mode shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Shift') setShiftPressed(true);
@@ -260,6 +289,8 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
       } else if (e.key === 'Escape') {
         setContextMenu(null);
         setEditingEdge(null);
+        setEditingTitleNodeId(null);
+        setEditingRemarkNodeId(null);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -274,7 +305,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     };
   }, []);
 
-  // Close context menu on any outside click
   useEffect(() => {
     if (!contextMenu) return;
     const close = () => setContextMenu(null);
@@ -282,10 +312,9 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     return () => window.removeEventListener('pointerdown', close);
   }, [contextMenu]);
 
-  // Effective canvas applying active drag offsets
   const effectiveCanvas = useMemo<Canvas>(() => {
     const hasNodeDrag = Object.keys(draggingNodeOffsets).length > 0;
-    if (!hasNodeDrag && !draggingFrameOffset && !resizingFrame) return canvas;
+    if (!hasNodeDrag && !draggingFrameOffset && !resizingFrame && !resizingNode) return canvas;
 
     const frames = canvas.frames.map((f) => {
       let next = f;
@@ -307,24 +336,31 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     });
 
     const nodes = canvas.nodes.map((n) => {
+      let next = n;
       const off = draggingNodeOffsets[n.id];
       if (off) {
-        return { ...n, x: n.x + off.x, y: n.y + off.y };
-      }
-      if (draggingFrameOffset && n.frameId === draggingFrameOffset.frameId) {
-        return {
-          ...n,
-          x: n.x + draggingFrameOffset.dx,
-          y: n.y + draggingFrameOffset.dy,
+        next = { ...next, x: next.x + off.x, y: next.y + off.y };
+      } else if (draggingFrameOffset && n.frameId === draggingFrameOffset.frameId) {
+        next = {
+          ...next,
+          x: next.x + draggingFrameOffset.dx,
+          y: next.y + draggingFrameOffset.dy,
         };
       }
-      return n;
+      if (resizingNode && resizingNode.nodeId === n.id) {
+        next = {
+          ...next,
+          width: resizingNode.width,
+          height: resizingNode.height,
+        };
+      }
+      return next;
     });
 
     return { ...canvas, frames, nodes };
-  }, [canvas, draggingNodeOffsets, draggingFrameOffset, resizingFrame]);
+  }, [canvas, draggingNodeOffsets, draggingFrameOffset, resizingFrame, resizingNode]);
 
-  // Mouse Wheel -> Smooth cursor-centered Zoom!
+  // Mouse Wheel -> Crisp cursor-centered Zoom!
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -336,7 +372,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
 
-      // Normalize line/page wheel delta across mice & trackpads
       let delta = e.deltaY;
       if (e.deltaMode === 1) delta *= 32;
       else if (e.deltaMode === 2) delta *= 400;
@@ -344,13 +379,21 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
 
       const sensitivity = e.ctrlKey || e.metaKey ? 0.0045 : 0.002;
       const zoomFactor = Math.exp(-clamped * sensitivity);
-      const nextZoom = Math.max(0.2, Math.min(2.5, vp.zoom * zoomFactor));
+      const rawNextZoom = Math.max(0.2, Math.min(2.5, vp.zoom * zoomFactor));
+      let nextZoom = Math.round(rawNextZoom * 100) / 100;
+      if (Math.abs(nextZoom - 1) <= 0.02) nextZoom = 1;
+      if (nextZoom === vp.zoom) {
+        // Ensure small wheel ticks still step cleanly by 2%
+        nextZoom = Math.max(0.2, Math.min(2.5, vp.zoom + (clamped < 0 ? 0.04 : -0.04)));
+        nextZoom = Math.round(nextZoom * 100) / 100;
+      }
+
       const wx = (mx - vp.x) / vp.zoom;
       const wy = (my - vp.y) / vp.zoom;
       const nextVp: CanvasViewport = {
         zoom: nextZoom,
-        x: mx - wx * nextZoom,
-        y: my - wy * nextZoom,
+        x: Math.round(mx - wx * nextZoom),
+        y: Math.round(my - wy * nextZoom),
       };
       updateLiveViewport(nextVp);
       scheduleViewportCommit(nextVp, false);
@@ -359,7 +402,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     return () => el.removeEventListener('wheel', onWheel);
   }, [containerRef, updateLiveViewport, scheduleViewportCommit]);
 
-  // Empty canvas pointerdown -> Pan (default / middle / Space) OR Marquee Select (Select mode / Shift)
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.target !== e.currentTarget) return;
     setContextMenu(null);
@@ -367,8 +409,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
 
     const shouldMarquee =
       e.button === 0 && !spacePressed && (mode === 'select' || e.shiftKey);
-    const shouldPan =
-      e.button === 1 || (e.button === 0 && !shouldMarquee);
+    const shouldPan = e.button === 1 || (e.button === 0 && !shouldMarquee);
 
     if (shouldPan) {
       e.preventDefault();
@@ -385,8 +426,8 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
         if (moved) {
           updateLiveViewport({
             ...startVp,
-            x: startVp.x + dx,
-            y: startVp.y + dy,
+            x: Math.round(startVp.x + dx),
+            y: Math.round(startVp.y + dy),
           });
         }
       };
@@ -462,10 +503,11 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     }
   };
 
-  // Dragging node(s) with RAF coalescing
   const handleNodePointerDown = (e: React.PointerEvent, node: CanvasNode) => {
     if (e.button !== 0 || spacePressed) return;
-    if ((e.target as HTMLElement).closest('.cf-port, input, button')) return;
+    if ((e.target as HTMLElement).closest('.cf-port, .cf-node-resize, input, textarea, button')) {
+      return;
+    }
     e.stopPropagation();
     setContextMenu(null);
 
@@ -503,7 +545,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
         dragRaf = window.requestAnimationFrame(() => {
           dragRaf = null;
           const offsets: Record<string, Point> = {};
-          for (const id of selectedIds) offsets[id] = { x: lastDx, y: lastDy };
+          for (const id of selectedIds) offsets[id] = { x: Math.round(lastDx), y: Math.round(lastDy) };
           setDraggingNodeOffsets(offsets);
 
           if (selectedIds.length === 1) {
@@ -558,7 +600,34 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     window.addEventListener('pointerup', onUp);
   };
 
-  // Dragging a Group Frame (moves frame + all its member cards together!)
+  // Resize custom freeform card
+  const handleNodeResizePointerDown = (e: React.PointerEvent, node: CanvasNode) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const startWorld = screenToWorld(e.clientX, e.clientY);
+    const startW = node.width;
+    const startH = node.height;
+    let finalW = startW;
+    let finalH = startH;
+
+    const onMove = (ev: PointerEvent) => {
+      const cur = screenToWorld(ev.clientX, ev.clientY);
+      finalW = Math.max(200, Math.round(startW + (cur.x - startWorld.x)));
+      finalH = Math.max(100, Math.round(startH + (cur.y - startWorld.y)));
+      setResizingNode({ nodeId: node.id, width: finalW, height: finalH });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      setResizingNode(null);
+      onUpdateCustomNode(node.id, { width: finalW, height: finalH });
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
   const handleFrameHeaderPointerDown = (e: React.PointerEvent, frame: CanvasFrame) => {
     if (e.button !== 0 || spacePressed) return;
     if ((e.target as HTMLElement).closest('button, input, .cf-port')) return;
@@ -583,7 +652,11 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
       if (dragRaf === null) {
         dragRaf = window.requestAnimationFrame(() => {
           dragRaf = null;
-          setDraggingFrameOffset({ frameId: frame.id, dx: lastDx, dy: lastDy });
+          setDraggingFrameOffset({
+            frameId: frame.id,
+            dx: Math.round(lastDx),
+            dy: Math.round(lastDy),
+          });
         });
       }
     };
@@ -613,7 +686,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     window.addEventListener('pointerup', onUp);
   };
 
-  // Resizing Group Frame
   const handleFrameResizePointerDown = (e: React.PointerEvent, frame: CanvasFrame) => {
     if (e.button !== 0) return;
     e.stopPropagation();
@@ -647,7 +719,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     window.addEventListener('pointerup', onUp);
   };
 
-  // Drawing a connection edge from any Card or Group Frame port
   const handlePortPointerDown = (
     e: React.PointerEvent,
     sourceType: EndpointType,
@@ -783,7 +854,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     );
   };
 
-  // Right-click menu helper
   const openContextMenuAt = (
     e: React.MouseEvent,
     menu:
@@ -796,8 +866,8 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     e.stopPropagation();
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect) return;
-    const x = Math.min(rect.width - 190, Math.max(8, e.clientX - rect.left));
-    const y = Math.min(rect.height - 220, Math.max(8, e.clientY - rect.top));
+    const x = Math.min(rect.width - 196, Math.max(8, e.clientX - rect.left));
+    const y = Math.min(rect.height - 250, Math.max(8, e.clientY - rect.top));
     if (menu.target === 'canvas') {
       const w = screenToWorld(e.clientX, e.clientY);
       setContextMenu({ x, y, worldX: w.x, worldY: w.y, target: 'canvas' });
@@ -806,7 +876,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     }
   };
 
-  // O(1) indexed edge routing
   const renderedEdges = useMemo(() => {
     const index = buildEndpointIndex(effectiveCanvas);
     return effectiveCanvas.edges
@@ -829,7 +898,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
 
   const selectedNodeIds = selection.type === 'nodes' ? new Set(selection.ids) : new Set<string>();
   const vp = liveViewport;
-  const gridSpacing = Math.max(12, 24 * vp.zoom);
+  const gridSpacing = Math.max(12, Math.round(24 * vp.zoom));
 
   const isEdgeRelated = (edge: CanvasEdge): boolean => {
     if (hoveredEndpoint) {
@@ -863,13 +932,13 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     const cx = rect.width / 2;
     const cy = rect.height / 2;
     const cur = viewportRef.current;
-    const nextZoom = Math.max(0.2, Math.min(2.5, cur.zoom * factor));
+    const nextZoom = Math.round(Math.max(0.2, Math.min(2.5, cur.zoom * factor)) * 100) / 100;
     const wx = (cx - cur.x) / cur.zoom;
     const wy = (cy - cur.y) / cur.zoom;
     const nextVp: CanvasViewport = {
-      zoom: nextZoom,
-      x: cx - wx * nextZoom,
-      y: cy - wy * nextZoom,
+      zoom: Math.abs(nextZoom - 1) <= 0.02 ? 1 : nextZoom,
+      x: Math.round(cx - wx * nextZoom),
+      y: Math.round(cy - wy * nextZoom),
     };
     updateLiveViewport(nextVp);
     scheduleViewportCommit(nextVp, true);
@@ -894,6 +963,22 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
       ? canvas.edges.find((e) => e.id === contextMenu.edgeId)
       : undefined;
 
+  const startEditNodeTitle = (node: CanvasNode) => {
+    const info = getNodeDisplayInfo(node, notes, sessionsById);
+    setEditingRemarkNodeId(null);
+    setEditingTitleNodeId(node.id);
+    setEditingTitleDraft(info.title);
+    onSelect({ type: 'nodes', ids: [node.id] });
+  };
+
+  const startEditNodeRemark = (node: CanvasNode) => {
+    const info = getNodeDisplayInfo(node, notes, sessionsById);
+    setEditingTitleNodeId(null);
+    setEditingRemarkNodeId(node.id);
+    setEditingRemarkDraft(info.remark);
+    onSelect({ type: 'nodes', ids: [node.id] });
+  };
+
   return (
     <div
       ref={containerRef}
@@ -916,7 +1001,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
       {selection.type === 'nodes' && selection.ids.length >= 2 && (
         <div className="cf-selection-bar">
           <span style={{ fontSize: 12, fontWeight: 600, padding: '0 4px' }}>
-            已选 {selection.ids.length} 个对话
+            已选 {selection.ids.length} 个卡片
           </span>
           <div className="cf-divider" />
           <button className="cf-btn cf-btn-primary" onClick={onWrapSelectedNodes}>
@@ -935,21 +1020,28 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
           <div className="cf-empty-card">
             <h3>开始规划你的 DeepSeek Harness 任务流程</h3>
             <p>
-              将长任务里的多个 DSH 对话整理成流程图：串联主线、将并列排查的多个会话装入同一个外框分组，并为每个对话写上不会随标题变化的固定备注。
+              既可以拖入 DSH 会话串联任务主线与并行外框，也可以随时添加<strong>普通思路卡片</strong>绘制分析流程图。
             </p>
             <div className="cf-empty-steps">
-              <div>• <strong>滚轮缩放</strong>，<strong>按住空白处拖拽</strong>平移画布，<strong>Shift+拖拽</strong>框选多卡片</div>
-              <div>• <strong>双击卡片</strong>快速填写备注（固定显示，不怕标题变动）</div>
-              <div>• 框选多个并行对话，按 <strong>G</strong> 套上外框作为一个整体</div>
-              <div>• 悬停卡片或外框边缘的<strong>圆点</strong>拉线串联上下游</div>
+              <div>• <strong>滚轮缩放</strong>，<strong>按住空白处拖拽</strong>平移，<strong>Shift+拖拽</strong>框选多卡片</div>
+              <div>• <strong>双击卡片标题</strong>修改对话/卡片名称，<strong>标题下方</strong>可独立填写备注</div>
+              <div>• 按 <strong>N</strong> 添加自定义普通卡片，按 <strong>G</strong> 给选中卡片套上并行外框</div>
+              <div>• 打开会话后，点击对话右上角<strong>「返回画布 ×」</strong>即可一键回到此处</div>
             </div>
-            <div style={{ display: 'flex', gap: 8, justifyContent: 'center', marginTop: 14 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'center', marginTop: 14 }}>
               {unplacedCount > 0 && (
                 <button className="cf-btn cf-btn-primary" onClick={onImportAllUnplaced}>
                   <DownloadCloud size={14} />
-                  <span>一键导入全部活跃对话 ({unplacedCount})</span>
+                  <span>导入未入画布对话 ({unplacedCount})</span>
                 </button>
               )}
+              <button
+                className="cf-btn cf-btn-outline"
+                onClick={() => onCreateCustomNodeAt(160, 140)}
+              >
+                <FilePlus2 size={14} />
+                <span>新建普通卡片</span>
+              </button>
               <button
                 className="cf-btn cf-btn-outline"
                 onClick={() => onCreateFrameAt(180, 120)}
@@ -1064,7 +1156,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                         e.stopPropagation();
                         onArrangeFrame(frame.id, 'vertical');
                       }}
-                      title="自动整齐排列框内并行对话"
+                      title="自动整齐排列框内并行卡片"
                     >
                       <Rows size={12} />
                     </button>
@@ -1092,16 +1184,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                 <div className="cf-frame-collapsed-body">
                   {members.length === 0
                     ? '空分组'
-                    : members
-                        .map(
-                          (m) =>
-                            getDisplayTitle(
-                              m.sessionId,
-                              notes[m.sessionId],
-                              sessionsById.get(m.sessionId),
-                            ).title,
-                        )
-                        .join(' · ')}
+                    : members.map((m) => getNodeDisplayInfo(m, notes, sessionsById).title).join(' · ')}
                 </div>
               )}
 
@@ -1113,7 +1196,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                   data-cf-endpoint-type="frame"
                   data-cf-endpoint-id={frame.id}
                   data-cf-port-side={port}
-                  title="拖拽此圆点，将整个并行外框连接到其他对话或外框"
+                  title="拖拽此圆点，将整个并行外框连接到其他卡片或外框"
                   onPointerDown={(e) => handlePortPointerDown(e, 'frame', frame.id, port)}
                 />
               ))}
@@ -1236,7 +1319,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
           )}
         </svg>
 
-        {/* Edge Labels & Inline Editor */}
         {renderedEdges.map(({ edge, mid }) =>
           editingEdge?.id === edge.id ? (
             <div
@@ -1285,14 +1367,14 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
           ) : null,
         )}
 
-        {/* LAYER 3: Conversation Cards (Nodes) */}
+        {/* LAYER 3: Conversation Cards & Custom Freeform Cards (Nodes) */}
         {effectiveCanvas.nodes.map((node) => {
           if (node.frameId && collapsedFrameIds.has(node.frameId)) return null;
-          const session = sessionsById.get(node.sessionId);
-          const note = notes[node.sessionId];
-          const display = getDisplayTitle(node.sessionId, note, session);
-          const palette = ACCENT_COLORS[note?.color ?? 'blue'] ?? ACCENT_COLORS.blue;
-          const statusMeta = getStatusMeta(note?.status);
+          const custom = isCustomNode(node);
+          const info = getNodeDisplayInfo(node, notes, sessionsById);
+          const session = !custom && node.sessionId ? sessionsById.get(node.sessionId) : undefined;
+          const palette = ACCENT_COLORS[info.color] ?? ACCENT_COLORS.blue;
+          const statusMeta = getStatusMeta(info.status);
           const isSelected = selectedNodeIds.has(node.id);
           const isRunning = Boolean(session?.running);
 
@@ -1300,7 +1382,9 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
             <div
               key={node.id}
               data-cf-node-id={node.id}
-              className={`cf-node ${isSelected ? 'cf-node-selected' : ''}`}
+              className={`cf-node ${custom ? 'cf-node-custom' : ''} ${
+                isSelected ? 'cf-node-selected' : ''
+              }`}
               style={{
                 left: node.x,
                 top: node.y,
@@ -1315,73 +1399,124 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                 )
               }
               onPointerDown={(e) => handleNodePointerDown(e, node)}
-              onDoubleClick={(e) => {
-                e.stopPropagation();
-                setEditingNodeId(node.id);
-                setEditingNodeDraft(note?.note ?? '');
-                onSelect({ type: 'nodes', ids: [node.id] });
-              }}
               onContextMenu={(e) => {
                 if (!(selection.type === 'nodes' && selection.ids.includes(node.id))) {
                   onSelect({ type: 'nodes', ids: [node.id] });
                 }
                 openContextMenuAt(e, { target: 'node', nodeId: node.id });
               }}
-              title={
-                display.isCustomNote
-                  ? `备注：${display.title}\n原对话标题：${display.originalTitle}\n双击可修改备注`
-                  : `${display.title}\n双击可添加固定备注`
-              }
             >
               <div className="cf-node-accent-bar" style={{ backgroundColor: palette.accent }} />
               <div className="cf-node-body">
-                <div className="cf-node-header">
-                  {editingNodeId === node.id ? (
+                {/* Title Row: Double-click edits Conversation Name / Custom Card Title */}
+                <div
+                  className="cf-node-header"
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    startEditNodeTitle(node);
+                  }}
+                  title={
+                    custom
+                      ? '双击修改普通卡片标题'
+                      : '双击修改对话名称（同步重命名 DSH 会话）'
+                  }
+                >
+                  {editingTitleNodeId === node.id ? (
                     <input
                       className="cf-node-inline-input"
                       autoFocus
-                      placeholder="输入备注（留空恢复原标题）"
-                      value={editingNodeDraft}
-                      onChange={(e) => setEditingNodeDraft(e.target.value)}
+                      placeholder={custom ? '输入卡片标题...' : '输入新的对话名称...'}
+                      value={editingTitleDraft}
+                      onChange={(e) => setEditingTitleDraft(e.target.value)}
                       onBlur={() => {
-                        onUpdateNoteText(node.sessionId, editingNodeDraft);
-                        setEditingNodeId(null);
+                        const trimmed = editingTitleDraft.trim();
+                        if (custom) {
+                          onUpdateCustomNode(node.id, { title: trimmed || '自定义卡片' });
+                        } else if (trimmed && node.sessionId) {
+                          onRenameSessionTitle(node.sessionId, trimmed);
+                        }
+                        setEditingTitleNodeId(null);
                       }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-                        if (e.key === 'Escape') setEditingNodeId(null);
+                        if (e.key === 'Escape') setEditingTitleNodeId(null);
                       }}
                     />
                   ) : (
-                    <div className="cf-node-title">{display.title}</div>
+                    <div className="cf-node-title">{info.title}</div>
                   )}
-                  <span
-                    className={`cf-run-dot ${isRunning ? 'cf-run-dot-running' : 'cf-run-dot-idle'}`}
-                    style={{ marginTop: 4 }}
-                    title={isRunning ? '该会话正在运行中' : '空闲'}
-                  />
+                  {!custom && (
+                    <span
+                      className={`cf-run-dot ${isRunning ? 'cf-run-dot-running' : 'cf-run-dot-idle'}`}
+                      style={{ marginTop: 4 }}
+                      title={isRunning ? '该会话正在运行中' : '空闲'}
+                    />
+                  )}
                 </div>
 
-                {note?.detail?.trim() ? (
-                  <div className="cf-node-sub">{note.detail}</div>
-                ) : display.isCustomNote ? (
-                  <div className="cf-node-sub" style={{ opacity: 0.72 }}>
-                    原：{display.originalTitle}
+                {/* Remark / Content Area BELOW Title */}
+                {editingRemarkNodeId === node.id ? (
+                  <textarea
+                    className="cf-node-inline-textarea"
+                    autoFocus
+                    placeholder={custom ? '输入思路分析或卡片内容...' : '输入备注（显示在标题下方）...'}
+                    value={editingRemarkDraft}
+                    onChange={(e) => setEditingRemarkDraft(e.target.value)}
+                    onBlur={() => {
+                      if (custom) {
+                        onUpdateCustomNode(node.id, { content: editingRemarkDraft });
+                      } else if (node.sessionId) {
+                        onUpdateNoteText(node.sessionId, editingRemarkDraft);
+                      }
+                      setEditingRemarkNodeId(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                        (e.target as HTMLTextAreaElement).blur();
+                      }
+                      if (!custom && e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        (e.target as HTMLTextAreaElement).blur();
+                      }
+                      if (e.key === 'Escape') setEditingRemarkNodeId(null);
+                    }}
+                  />
+                ) : info.remark ? (
+                  <div
+                    className={custom ? 'cf-node-custom-body' : 'cf-node-remark'}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      startEditNodeRemark(node);
+                    }}
+                    title={custom ? '双击编辑卡片内容' : '双击编辑备注'}
+                  >
+                    {info.remark}
                   </div>
-                ) : session?.workspaceTitle ? (
-                  <div className="cf-node-sub" style={{ opacity: 0.72 }}>
-                    {session.workspaceTitle}
+                ) : (
+                  <div
+                    className="cf-node-remark-placeholder"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      startEditNodeRemark(node);
+                    }}
+                  >
+                    {custom ? '+ 点击编写思路内容...' : '+ 添加备注...'}
                   </div>
-                ) : null}
+                )}
 
                 <div className="cf-node-footer">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
-                    {display.isCustomNote && (
+                    {custom ? (
+                      <span className="cf-custom-tag">
+                        <FileText size={9} />
+                        普通卡片
+                      </span>
+                    ) : info.remark ? (
                       <span className="cf-note-tag">
                         <StickyNote size={9} />
                         备注
                       </span>
-                    )}
+                    ) : null}
                     {statusMeta.value !== 'none' && (
                       <span
                         className="cf-status-pill"
@@ -1396,27 +1531,46 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                       className="cf-node-open-btn"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setEditingNodeId(node.id);
-                        setEditingNodeDraft(note?.note ?? '');
+                        startEditNodeRemark(node);
                       }}
-                      title="编辑备注"
+                      title={custom ? '编辑内容' : '编辑备注'}
                     >
                       <Pencil size={10} />
                     </button>
-                    <button
-                      className="cf-node-open-btn"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenSession(node.sessionId);
-                      }}
-                      title="跳转到此 DSH 对话"
-                    >
-                      <ExternalLink size={10} />
-                      <span>打开</span>
-                    </button>
+                    {!custom && node.sessionId && (
+                      <button
+                        className="cf-node-open-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenSession(node.sessionId!);
+                        }}
+                        title="跳转到此 DSH 对话"
+                      >
+                        <ExternalLink size={10} />
+                        <span>打开</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
+
+              {/* Resize handle for custom freeform cards */}
+              {custom && (
+                <div
+                  className="cf-node-resize"
+                  onPointerDown={(e) => handleNodeResizePointerDown(e, node)}
+                  title="拖拽调整卡片大小"
+                >
+                  <svg width="9" height="9" viewBox="0 0 10 10">
+                    <path
+                      d="M9 1L1 9M9 5L5 9"
+                      stroke={palette.accent}
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                </div>
+              )}
 
               {PORTS.map((port) => (
                 <div
@@ -1434,7 +1588,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
         })}
       </div>
 
-      {/* Marquee Selection Overlay */}
       {marquee && (
         <div
           className="cf-marquee"
@@ -1459,6 +1612,16 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
               <button
                 className="cf-context-item"
                 onClick={() => {
+                  onCreateCustomNodeAt(contextMenu.worldX - 124, contextMenu.worldY - 62);
+                  setContextMenu(null);
+                }}
+              >
+                <FilePlus2 size={13} />
+                <span>在此处新建普通卡片 (N)</span>
+              </button>
+              <button
+                className="cf-context-item"
+                onClick={() => {
                   onCreateFrameAt(contextMenu.worldX - 160, contextMenu.worldY - 100);
                   setContextMenu(null);
                 }}
@@ -1466,6 +1629,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                 <FolderPlus size={13} />
                 <span>在此处新建并行外框</span>
               </button>
+              <div className="cf-context-sep" />
               <button
                 className="cf-context-item"
                 onClick={() => {
@@ -1505,24 +1669,35 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
               <button
                 className="cf-context-item"
                 onClick={() => {
-                  setEditingNodeId(contextNode.id);
-                  setEditingNodeDraft(notes[contextNode.sessionId]?.note ?? '');
+                  startEditNodeTitle(contextNode);
                   setContextMenu(null);
                 }}
               >
                 <Pencil size={13} />
-                <span>编辑卡片备注</span>
+                <span>{isCustomNode(contextNode) ? '修改卡片标题' : '修改对话名称'}</span>
               </button>
               <button
                 className="cf-context-item"
                 onClick={() => {
-                  onOpenSession(contextNode.sessionId);
+                  startEditNodeRemark(contextNode);
                   setContextMenu(null);
                 }}
               >
-                <ExternalLink size={13} />
-                <span>跳转到此 DSH 对话</span>
+                <StickyNote size={13} />
+                <span>{isCustomNode(contextNode) ? '编辑卡片内容' : '编辑下方备注'}</span>
               </button>
+              {!isCustomNode(contextNode) && contextNode.sessionId && (
+                <button
+                  className="cf-context-item"
+                  onClick={() => {
+                    onOpenSession(contextNode.sessionId!);
+                    setContextMenu(null);
+                  }}
+                >
+                  <ExternalLink size={13} />
+                  <span>跳转到此 DSH 对话</span>
+                </button>
+              )}
               <div className="cf-context-sep" />
               <button
                 className="cf-context-item"
@@ -1563,7 +1738,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                 }}
               >
                 <Trash2 size={13} />
-                <span>从画布移除</span>
+                <span>{isCustomNode(contextNode) ? '删除普通卡片' : '从画布移除'}</span>
               </button>
             </>
           )}
@@ -1705,7 +1880,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
           <button
             className={`cf-mode-btn ${mode === 'pan' ? 'cf-mode-btn-active' : ''}`}
             onClick={() => setMode('pan')}
-            title="抓手模式 (快捷键 H)：按住空白处拖动画布，滚轮缩放，按住 Shift 拖拽可临时框选"
+            title="抓手模式 (H)：按住空白处拖动画布，滚轮缩放，按住 Shift 拖拽可临时框选"
           >
             <Hand size={13} />
             <span>平移</span>
@@ -1713,7 +1888,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
           <button
             className={`cf-mode-btn ${mode === 'select' ? 'cf-mode-btn-active' : ''}`}
             onClick={() => setMode('select')}
-            title="框选模式 (快捷键 V)：拖拽空白处框选多个并行卡片，按住空格可临时平移"
+            title="框选模式 (V)：拖拽空白处框选多个并行卡片，按住空格可临时平移"
           >
             <MousePointer2 size={13} />
             <span>框选</span>

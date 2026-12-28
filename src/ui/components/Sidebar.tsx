@@ -12,7 +12,7 @@ import {
   StickyNote,
 } from 'lucide-react';
 import {
-  getDisplayTitle,
+  getSessionTitleInfo,
   type ConversationNote,
   type DshSession,
   type DshWorkspace,
@@ -21,6 +21,8 @@ import {
 interface SidebarProps {
   sessions: DshSession[];
   workspaces: DshWorkspace[];
+  selectedWorkspaceId: string;
+  onSelectWorkspaceId: (workspaceId: string) => void;
   notes: Record<string, ConversationNote>;
   placedSessionIds: Set<string>;
   includeSubagents: boolean;
@@ -35,7 +37,7 @@ interface SidebarProps {
   onOpenCreateModal: () => void;
 }
 
-type FilterMode = 'all' | 'unplaced' | 'annotated' | 'running';
+type FilterMode = 'unplaced' | 'all' | 'annotated' | 'running';
 
 const UNGROUPED_KEY = '__ungrouped__';
 
@@ -56,6 +58,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
   ({
     sessions,
     workspaces,
+    selectedWorkspaceId,
+    onSelectWorkspaceId,
     notes,
     placedSessionIds,
     includeSubagents,
@@ -70,10 +74,10 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
     onOpenCreateModal,
   }) => {
     const [query, setQuery] = useState('');
-    const [filterMode, setFilterMode] = useState<FilterMode>('all');
-    const [workspaceFilter, setWorkspaceFilter] = useState<string>('all');
+    // Default filter is 'unplaced' (未入画布) — what users care about organizing next!
+    const [filterMode, setFilterMode] = useState<FilterMode>('unplaced');
 
-    // Only real DSH workspaces from workspace.json (never fake folders from orphaned cwd paths!)
+    // Only real DSH workspaces from workspace.json (never fake folders from orphaned cwd paths)
     const { workspaceOptions, ungroupedCount } = useMemo(() => {
       const counts = new Map<string, number>();
       let ungrouped = 0;
@@ -84,29 +88,47 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
           ungrouped++;
         }
       }
-      const options = workspaces
-        .map((ws) => ({
-          id: ws.id,
-          label: ws.title,
-          count: counts.get(ws.id) ?? 0,
-        }))
-        .filter((opt) => opt.count > 0);
+      const options = workspaces.map((ws) => ({
+        id: ws.id,
+        label: ws.title,
+        count: counts.get(ws.id) ?? 0,
+      }));
       return { workspaceOptions: options, ungroupedCount: ungrouped };
     }, [sessions, workspaces]);
 
-    // Show workspace dropdown only when there are 2+ meaningful buckets
-    const showWorkspaceSelect =
-      workspaceOptions.length + (ungroupedCount > 0 ? 1 : 0) > 1;
+    // Resolve effective workspace selection (keep saved workspace even if temporarily empty;
+    // only fall back to 'all' if the saved workspace ID no longer exists in workspace.json)
+    const effectiveWorkspaceId = useMemo(() => {
+      if (selectedWorkspaceId === 'all') return 'all';
+      if (selectedWorkspaceId === UNGROUPED_KEY) return UNGROUPED_KEY;
+      if (workspaces.length === 0) return selectedWorkspaceId;
+      if (workspaces.some((w) => w.id === selectedWorkspaceId)) return selectedWorkspaceId;
+      return 'all';
+    }, [selectedWorkspaceId, workspaces]);
+
+    const showWorkspaceSelect = workspaceOptions.length > 0;
+
+    // Sessions within currently selected workspace
+    const workspaceScoped = useMemo(() => {
+      return sessions.filter((session) => {
+        if (effectiveWorkspaceId === UNGROUPED_KEY) {
+          return !session.workspaceId;
+        }
+        if (effectiveWorkspaceId !== 'all') {
+          return session.workspaceId === effectiveWorkspaceId;
+        }
+        return true;
+      });
+    }, [sessions, effectiveWorkspaceId]);
+
+    const unplacedInWorkspaceCount = useMemo(
+      () => workspaceScoped.filter((s) => !placedSessionIds.has(s.id)).length,
+      [workspaceScoped, placedSessionIds],
+    );
 
     const filtered = useMemo(() => {
       const q = query.trim().toLowerCase();
-      return sessions.filter((session) => {
-        if (workspaceFilter === UNGROUPED_KEY) {
-          if (session.workspaceId) return false;
-        } else if (workspaceFilter !== 'all') {
-          if (session.workspaceId !== workspaceFilter) return false;
-        }
-
+      return workspaceScoped.filter((session) => {
         const isPlaced = placedSessionIds.has(session.id);
         const note = notes[session.id];
         const hasNote = Boolean(note?.note?.trim());
@@ -117,6 +139,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
 
         if (q) {
           const hay = [
+            note?.customTitle ?? '',
             note?.note ?? '',
             note?.detail ?? '',
             session.displayTitle,
@@ -130,7 +153,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
         }
         return true;
       });
-    }, [sessions, notes, placedSessionIds, query, filterMode, workspaceFilter]);
+    }, [workspaceScoped, notes, placedSessionIds, query, filterMode]);
 
     const unplacedVisibleIds = useMemo(
       () => filtered.filter((s) => !placedSessionIds.has(s.id)).map((s) => s.id),
@@ -164,33 +187,61 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
             </div>
           </div>
 
+          {showWorkspaceSelect && (
+            <select
+              className="cf-input"
+              style={{ height: 28, fontSize: 12 }}
+              value={effectiveWorkspaceId}
+              onChange={(e) => onSelectWorkspaceId(e.target.value)}
+              title="选择工作区（会自动长期记忆）"
+            >
+              <option value="all">全部工作区 ({sessions.length})</option>
+              {workspaceOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  工作区：{opt.label} ({opt.count})
+                </option>
+              ))}
+              {ungroupedCount > 0 && (
+                <option value={UNGROUPED_KEY}>未分组对话 ({ungroupedCount})</option>
+              )}
+            </select>
+          )}
+
           <div className="cf-search-box">
             <Search size={13} />
             <input
               className="cf-input cf-search-input"
-              placeholder="搜索备注或对话标题..."
+              placeholder="搜索对话标题或备注..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
           </div>
 
           <div className="cf-filter-row">
-            {(
-              [
-                ['all', '全部'],
-                ['unplaced', '未入画布'],
-                ['annotated', '已备注'],
-                ['running', '运行中'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                className={`cf-chip ${filterMode === key ? 'cf-chip-active' : ''}`}
-                onClick={() => setFilterMode(key)}
-              >
-                {label}
-              </button>
-            ))}
+            <button
+              className={`cf-chip ${filterMode === 'unplaced' ? 'cf-chip-active' : ''}`}
+              onClick={() => setFilterMode('unplaced')}
+            >
+              未入画布 ({unplacedInWorkspaceCount})
+            </button>
+            <button
+              className={`cf-chip ${filterMode === 'all' ? 'cf-chip-active' : ''}`}
+              onClick={() => setFilterMode('all')}
+            >
+              全部
+            </button>
+            <button
+              className={`cf-chip ${filterMode === 'annotated' ? 'cf-chip-active' : ''}`}
+              onClick={() => setFilterMode('annotated')}
+            >
+              有备注
+            </button>
+            <button
+              className={`cf-chip ${filterMode === 'running' ? 'cf-chip-active' : ''}`}
+              onClick={() => setFilterMode('running')}
+            >
+              运行中
+            </button>
             <button
               className={`cf-chip ${includeSubagents ? 'cf-chip-active' : ''}`}
               onClick={onToggleIncludeSubagents}
@@ -199,25 +250,6 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
               含子会话
             </button>
           </div>
-
-          {showWorkspaceSelect && (
-            <select
-              className="cf-input"
-              style={{ height: 27, fontSize: 11.5 }}
-              value={workspaceFilter}
-              onChange={(e) => setWorkspaceFilter(e.target.value)}
-            >
-              <option value="all">全部工作区 ({sessions.length})</option>
-              {workspaceOptions.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label} ({opt.count})
-                </option>
-              ))}
-              {ungroupedCount > 0 && (
-                <option value={UNGROUPED_KEY}>未分组对话 ({ungroupedCount})</option>
-              )}
-            </select>
-          )}
         </div>
 
         <div className="cf-conv-list">
@@ -228,14 +260,30 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
                 textAlign: 'center',
                 color: 'var(--cf-text-tertiary)',
                 fontSize: 12,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: 8,
               }}
             >
-              没有符合条件的 DSH 对话
+              <span>
+                {filterMode === 'unplaced'
+                  ? '当前工作区对话已全部放入画布'
+                  : '没有符合条件的 DSH 对话'}
+              </span>
+              {filterMode === 'unplaced' && workspaceScoped.length > 0 && (
+                <button
+                  className="cf-chip cf-chip-active"
+                  onClick={() => setFilterMode('all')}
+                >
+                  查看全部 ({workspaceScoped.length})
+                </button>
+              )}
             </div>
           ) : (
             filtered.map((session) => {
               const note = notes[session.id];
-              const display = getDisplayTitle(session.id, note, session);
+              const info = getSessionTitleInfo(session.id, note, session);
               const isPlaced = placedSessionIds.has(session.id);
 
               return (
@@ -251,9 +299,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
                     if (isPlaced) onFocusOnCanvas(session.id);
                   }}
                   title={
-                    display.isCustomNote
-                      ? `备注：${display.title}\n原标题：${display.originalTitle}\n拖拽到画布即可添加`
-                      : `${display.title}\n拖拽到画布即可添加`
+                    info.remark
+                      ? `${info.title}\n备注：${info.remark}\n拖拽到画布即可添加`
+                      : `${info.title}\n拖拽到画布即可添加`
                   }
                 >
                   <div className="cf-conv-item-top">
@@ -271,14 +319,14 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
                           session.running ? 'cf-run-dot-running' : 'cf-run-dot-idle'
                         }`}
                       />
-                      <span className="cf-conv-title">{display.title}</span>
+                      <span className="cf-conv-title">{info.title}</span>
                     </div>
 
                     <div className="cf-conv-actions" onClick={(e) => e.stopPropagation()}>
                       <button
                         className="cf-mini-btn"
                         onClick={() => onQuickEditNote(session.id)}
-                        title="编辑备注（固定显示，不受标题变化影响）"
+                        title="编辑标题与备注"
                       >
                         <Pencil size={12} />
                       </button>
@@ -310,7 +358,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
                     </div>
                   </div>
 
-                  {display.isCustomNote ? (
+                  {info.remark ? (
                     <div
                       className="cf-conv-sub"
                       style={{ display: 'flex', alignItems: 'center', gap: 4 }}
@@ -320,7 +368,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
                         备注
                       </span>
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        原：{display.originalTitle}
+                        {info.remark}
                       </span>
                     </div>
                   ) : (
@@ -359,7 +407,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
             className="cf-btn cf-btn-outline"
             disabled={unplacedVisibleIds.length === 0}
             onClick={() => onBatchAddToCanvas(unplacedVisibleIds)}
-            title="将当前筛选列表中尚未在画布上的对话批量添加到画布"
+            title="将当前列表中尚未在画布上的对话批量添加到画布"
           >
             <DownloadCloud size={13} />
             <span>导入未入画布 ({unplacedVisibleIds.length})</span>

@@ -1,15 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  AccentColor,
-  Canvas,
-  CanvasEdge,
-  CanvasFrame,
-  CanvasNode,
-  CanvasViewport,
-  DshSession,
-  DshWorkspace,
-  NodeStatus,
-  PersistedState,
+import {
+  isCustomNode,
+  type AccentColor,
+  type Canvas,
+  type CanvasEdge,
+  type CanvasFrame,
+  type CanvasNode,
+  type CanvasViewport,
+  type DshSession,
+  type DshWorkspace,
+  type NodeStatus,
+  type PersistedState,
 } from '../shared/types.js';
 import { TopBar } from './components/TopBar.js';
 import { Sidebar } from './components/Sidebar.js';
@@ -41,6 +42,7 @@ export interface DshClientBridge {
     title?: string;
     cwd?: string;
   }): Promise<{ session?: DshSession; error?: string }>;
+  renameSession(sessionId: string, title: string): Promise<{ ok: boolean; error?: string }>;
   openSession(sessionId: string): boolean;
 }
 
@@ -73,6 +75,7 @@ function createInitialState(): PersistedState {
     canvases: [c],
     notes: {},
     sessionCache: {},
+    preferences: { selectedWorkspaceId: 'all' },
   };
 }
 
@@ -106,7 +109,6 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
 
-  // Incremented only on programmatic viewport jumps (FitView / Focus / AutoLayout / Import)
   const [viewportVersion, setViewportVersion] = useState(0);
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -145,14 +147,12 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
     }, 2400);
   }, []);
 
-  // Subscribe to DSH client reactive sessions store (`ctx.sessions.list`)
   useEffect(() => {
     return bridge.subscribeLiveClientSessions(() => {
       setLiveSessionsTick((n) => n + 1);
     });
   }, [bridge]);
 
-  // Initial load from host webServer + sessions + workspaces
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -185,7 +185,6 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
     };
   }, [bridge, includeSubagents]);
 
-  // Debounced persistence (coalesces both localStorage & server PUT; flushes on unmount/hide)
   const flushSave = useCallback(
     async (snapshot: PersistedState) => {
       dirtyRef.current = false;
@@ -217,7 +216,6 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
     [flushSave],
   );
 
-  // Flush pending changes if the user switches away or closes the panel
   useEffect(() => {
     const onHide = () => {
       if (dirtyRef.current) {
@@ -259,8 +257,6 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
     [bridge, includeSubagents, showToast],
   );
 
-  // Merge cached + host + reactive client sessions.
-  // Strictly excludes archived sessions, blank sessions, and untitled orphan sessions outside active workspaces.
   const { sessionsById, allSessions } = useMemo(() => {
     void liveSessionsTick;
     const liveClient = bridge.getLiveClientSessions(includeSubagents, excludedSessionIds);
@@ -298,7 +294,6 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
     ).filter((s) => {
       if (excludedSessionIds.has(s.id)) return false;
       if (s.blank) return false;
-      // Exclude untitled orphan sessions from deleted/old directories when real workspaces exist
       if (hasRealWorkspaces && !s.workspaceId && !s.title.trim()) return false;
       return true;
     });
@@ -321,14 +316,27 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
   );
 
   const placedSessionIds = useMemo(
-    () => new Set(activeCanvas.nodes.map((n) => n.sessionId)),
+    () =>
+      new Set(
+        activeCanvas.nodes
+          .filter((n) => !isCustomNode(n) && Boolean(n.sessionId))
+          .map((n) => n.sessionId!),
+      ),
     [activeCanvas.nodes],
   );
 
-  const unplacedAllIds = useMemo(
-    () => allSessions.filter((s) => !placedSessionIds.has(s.id)).map((s) => s.id),
-    [allSessions, placedSessionIds],
-  );
+  const selectedWorkspaceId = state.preferences?.selectedWorkspaceId ?? 'all';
+
+  const unplacedInSelectedWorkspaceIds = useMemo(() => {
+    return allSessions
+      .filter((s) => {
+        if (placedSessionIds.has(s.id)) return false;
+        if (selectedWorkspaceId === '__ungrouped__') return !s.workspaceId;
+        if (selectedWorkspaceId !== 'all') return s.workspaceId === selectedWorkspaceId;
+        return true;
+      })
+      .map((s) => s.id);
+  }, [allSessions, placedSessionIds, selectedWorkspaceId]);
 
   const mutateState = useCallback(
     (updater: (prev: PersistedState) => PersistedState, pushHistory = false, immediate = false) => {
@@ -358,7 +366,24 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
     [mutateState],
   );
 
-  // Called only after pan/zoom settles (never per-frame)
+  // Persist chosen workspace immediately so reopening preserves it long-term!
+  const handleSelectWorkspaceId = useCallback(
+    (workspaceId: string) => {
+      mutateState(
+        (prev) => ({
+          ...prev,
+          preferences: {
+            ...(prev.preferences ?? {}),
+            selectedWorkspaceId: workspaceId,
+          },
+        }),
+        false,
+        true,
+      );
+    },
+    [mutateState],
+  );
+
   const handleViewportCommit = useCallback(
     (vp: CanvasViewport) => {
       mutateActiveCanvas((c) => ({ ...c, viewport: vp }), false);
@@ -408,10 +433,12 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
     const pad = 64;
     const bw = Math.max(100, maxX - minX);
     const bh = Math.max(100, maxY - minY);
-    const zoom = Math.max(
+    const rawZoom = Math.max(
       0.3,
       Math.min(1.15, Math.min((rect.width - pad * 2) / bw, (rect.height - pad * 2) / bh)),
     );
+    let zoom = Math.round(rawZoom * 100) / 100;
+    if (Math.abs(zoom - 1) <= 0.02) zoom = 1;
     const x = Math.round((rect.width - bw * zoom) / 2 - minX * zoom);
     const y = Math.round((rect.height - bh * zoom) / 2 - minY * zoom);
     applyProgrammaticViewport({ x, y, zoom });
@@ -423,7 +450,7 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
         latestStateRef.current.canvases.find(
           (c) => c.id === latestStateRef.current.activeCanvasId,
         ) ?? latestStateRef.current.canvases[0];
-      const existing = curCanvas.nodes.find((n) => n.sessionId === sessionId);
+      const existing = curCanvas.nodes.find((n) => !isCustomNode(n) && n.sessionId === sessionId);
       if (existing) {
         setSelection({ type: 'nodes', ids: [existing.id] });
         setInspectorOpen(true);
@@ -445,11 +472,12 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
 
       const newNode: CanvasNode = {
         id: makeId('node'),
+        kind: 'session',
         sessionId,
         x,
         y,
         width: DEFAULT_NODE_WIDTH,
-        height: DEFAULT_NODE_HEIGHT,
+        height: DEFAULT_NODE_HEIGHT + 12,
         frameId: null,
       };
 
@@ -488,6 +516,79 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
     [sessionsById, mutateState, showToast],
   );
 
+  // Create a Custom Freeform Card (普通卡片 / 思路分析节点)
+  const createCustomNodeAt = useCallback(
+    (worldX?: number, worldY?: number) => {
+      const curCanvas =
+        latestStateRef.current.canvases.find(
+          (c) => c.id === latestStateRef.current.activeCanvasId,
+        ) ?? latestStateRef.current.canvases[0];
+
+      const el = canvasContainerRef.current;
+      const vp = curCanvas.viewport;
+      let x = worldX;
+      let y = worldY;
+      if (x === undefined || y === undefined) {
+        const cx = el ? (el.clientWidth / 2 - vp.x) / vp.zoom : 240;
+        const cy = el ? (el.clientHeight / 2 - vp.y) / vp.zoom : 200;
+        const offset = (curCanvas.nodes.length % 6) * 24;
+        x = Math.round(cx - DEFAULT_NODE_WIDTH / 2 + offset);
+        y = Math.round(cy - 64 + offset);
+      }
+
+      const customCount = curCanvas.nodes.filter((n) => isCustomNode(n)).length + 1;
+      const newNode: CanvasNode = {
+        id: makeId('card'),
+        kind: 'custom',
+        title: `思路卡片 ${customCount}`,
+        content: '',
+        color: 'amber',
+        status: 'none',
+        x: Math.round(x),
+        y: Math.round(y),
+        width: DEFAULT_NODE_WIDTH,
+        height: 128,
+        frameId: null,
+      };
+
+      mutateActiveCanvas((c) => {
+        const hitFrame = findContainingFrame(newNode, c.frames);
+        let nextFrames = c.frames;
+        if (hitFrame) {
+          newNode.frameId = hitFrame.id;
+          nextFrames = c.frames.map((f) =>
+            f.id === hitFrame.id ? expandFrameToContainNode(f, newNode) : f,
+          );
+        }
+        return {
+          ...c,
+          frames: nextFrames,
+          nodes: [...c.nodes, newNode],
+          updatedAt: new Date().toISOString(),
+        };
+      }, true);
+
+      setSelection({ type: 'nodes', ids: [newNode.id] });
+      setInspectorOpen(true);
+      showToast('已新建普通卡片（双击标题或正文可直接编辑）');
+    },
+    [mutateActiveCanvas, showToast],
+  );
+
+  const handleUpdateCustomNode = useCallback(
+    (
+      nodeId: string,
+      patch: Partial<Pick<CanvasNode, 'title' | 'content' | 'color' | 'status' | 'width' | 'height'>>,
+    ) => {
+      mutateActiveCanvas((c) => ({
+        ...c,
+        nodes: c.nodes.map((n) => (n.id === nodeId ? { ...n, ...patch } : n)),
+        updatedAt: new Date().toISOString(),
+      }), false);
+    },
+    [mutateActiveCanvas],
+  );
+
   const handleBatchAddToCanvas = useCallback(
     (sessionIds: string[]) => {
       if (sessionIds.length === 0) return;
@@ -502,7 +603,9 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
           sessionCache: nextCache,
           canvases: prev.canvases.map((c) => {
             if (c.id !== prev.activeCanvasId) return c;
-            const existingSet = new Set(c.nodes.map((n) => n.sessionId));
+            const existingSet = new Set(
+              c.nodes.filter((n) => !isCustomNode(n) && n.sessionId).map((n) => n.sessionId!),
+            );
             const toAdd = sessionIds.filter((id) => !existingSet.has(id));
             if (toAdd.length === 0) return c;
 
@@ -512,11 +615,12 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
             const cols = Math.min(4, Math.max(1, Math.ceil(Math.sqrt(toAdd.length))));
             const added: CanvasNode[] = toAdd.map((sid, i) => ({
               id: makeId('node'),
+              kind: 'session',
               sessionId: sid,
               x: 80 + (i % cols) * (DEFAULT_NODE_WIDTH + 48),
-              y: baseY + Math.floor(i / cols) * (DEFAULT_NODE_HEIGHT + 36),
+              y: baseY + Math.floor(i / cols) * (DEFAULT_NODE_HEIGHT + 44),
               width: DEFAULT_NODE_WIDTH,
-              height: DEFAULT_NODE_HEIGHT,
+              height: DEFAULT_NODE_HEIGHT + 12,
               frameId: null,
             }));
 
@@ -540,7 +644,7 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
         latestStateRef.current.canvases.find(
           (c) => c.id === latestStateRef.current.activeCanvasId,
         ) ?? latestStateRef.current.canvases[0];
-      const node = curCanvas.nodes.find((n) => n.sessionId === sessionId);
+      const node = curCanvas.nodes.find((n) => !isCustomNode(n) && n.sessionId === sessionId);
       if (!node) return;
       const el = canvasContainerRef.current;
       if (el) {
@@ -568,7 +672,13 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
   const handleUpdateNote = useCallback(
     (
       sessionId: string,
-      patch: { note?: string; detail?: string; status?: NodeStatus; color?: AccentColor },
+      patch: {
+        customTitle?: string;
+        note?: string;
+        detail?: string;
+        status?: NodeStatus;
+        color?: AccentColor;
+      },
     ) => {
       mutateState((prev) => {
         const existing = prev.notes[sessionId];
@@ -578,6 +688,8 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
             ...prev.notes,
             [sessionId]: {
               sessionId,
+              customTitle:
+                patch.customTitle !== undefined ? patch.customTitle : existing?.customTitle,
               note: patch.note !== undefined ? patch.note : (existing?.note ?? ''),
               detail: patch.detail !== undefined ? patch.detail : existing?.detail,
               status: patch.status !== undefined ? patch.status : existing?.status,
@@ -589,6 +701,54 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
       }, false);
     },
     [mutateState],
+  );
+
+  // Double-clicking a conversation card title renames the real DSH session AND updates local state!
+  const handleRenameSessionTitle = useCallback(
+    (sessionId: string, newTitle: string) => {
+      const trimmed = newTitle.trim();
+      if (!trimmed) return;
+
+      // Optimistically update local customTitle + cached session displayTitle
+      mutateState((prev) => {
+        const existingNote = prev.notes[sessionId];
+        const existingSess = prev.sessionCache[sessionId];
+        return {
+          ...prev,
+          notes: {
+            ...prev.notes,
+            [sessionId]: {
+              sessionId,
+              customTitle: trimmed,
+              note: existingNote?.note ?? '',
+              detail: existingNote?.detail,
+              status: existingNote?.status,
+              color: existingNote?.color,
+              updatedAt: new Date().toISOString(),
+            },
+          },
+          sessionCache: existingSess
+            ? {
+                ...prev.sessionCache,
+                [sessionId]: { ...existingSess, title: trimmed, displayTitle: trimmed },
+              }
+            : prev.sessionCache,
+        };
+      }, false);
+
+      setHostSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, title: trimmed, displayTitle: trimmed } : s)),
+      );
+
+      void bridge.renameSession(sessionId, trimmed).then((res) => {
+        if (res.ok) {
+          showToast(`已重命名对话为「${trimmed}」`);
+        } else {
+          showToast('已更新画布标题（同步到 DSH 失败：' + (res.error ?? '未知错误') + '）');
+        }
+      });
+    },
+    [bridge, mutateState, showToast],
   );
 
   const wrapNodeIdsInFrame = useCallback(
@@ -638,7 +798,7 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
       setInspectorOpen(true);
       showToast(
         selectedNodes.length > 0
-          ? `已将 ${selectedNodes.length} 个并行对话套入外框「${newFrame.title}」`
+          ? `已将 ${selectedNodes.length} 个并行卡片套入外框「${newFrame.title}」`
           : `已新建并行外框「${newFrame.title}」，可将卡片拖入其中`,
       );
     },
@@ -751,7 +911,7 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
         updatedAt: new Date().toISOString(),
       }), true);
       setSelection({ type: 'none' });
-      showToast('已解散外框，对话卡片已保留');
+      showToast('已解散外框，卡片已保留');
     },
     [mutateActiveCanvas, showToast],
   );
@@ -883,6 +1043,12 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
         return;
       }
 
+      if ((e.key === 'n' || e.key === 'N') && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        createCustomNodeAt();
+        return;
+      }
+
       if (e.key === 'g' || e.key === 'G') {
         if (selection.type === 'nodes' && selection.ids.length > 0) {
           e.preventDefault();
@@ -912,6 +1078,7 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
     handleUndo,
     handleRedo,
     handleFitView,
+    createCustomNodeAt,
     handleCreateOrWrapFrame,
     handleDeleteEdge,
     handleRemoveNodes,
@@ -1062,7 +1229,7 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
       latestStateRef.current.canvases.find(
         (c) => c.id === latestStateRef.current.activeCanvasId,
       ) ?? latestStateRef.current.canvases[0];
-    const placed = cur.nodes.find((n) => n.sessionId === sessionId);
+    const placed = cur.nodes.find((n) => !isCustomNode(n) && n.sessionId === sessionId);
     if (placed) {
       setSelection({ type: 'nodes', ids: [placed.id] });
     } else {
@@ -1083,6 +1250,7 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
   const handleToggleInspector = useCallback(() => setInspectorOpen((v) => !v), []);
   const handleImportClick = useCallback(() => fileInputRef.current?.click(), []);
   const handleOpenCreateModal = useCallback(() => setCreateModal(true), []);
+  const handleCreateCustomNodeDefault = useCallback(() => createCustomNodeAt(), [createCustomNodeAt]);
   const handleToggleSubagents = useCallback(() => {
     setIncludeSubagents((prev) => {
       const next = !prev;
@@ -1108,6 +1276,7 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
         onCreateCanvas={handleCreateCanvas}
         onRenameCanvas={handleRenameCanvas}
         onDeleteCanvas={handleDeleteCanvas}
+        onCreateCustomNode={handleCreateCustomNodeDefault}
         onCreateFrame={handleCreateOrWrapFrame}
         onAutoLayout={handleAutoLayout}
         onFitView={handleFitView}
@@ -1122,6 +1291,8 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
           <Sidebar
             sessions={allSessions}
             workspaces={workspaces}
+            selectedWorkspaceId={selectedWorkspaceId}
+            onSelectWorkspaceId={handleSelectWorkspaceId}
             notes={state.notes}
             placedSessionIds={placedSessionIds}
             includeSubagents={includeSubagents}
@@ -1143,14 +1314,17 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
           sessionsById={sessionsById}
           notes={state.notes}
           selection={selection}
-          unplacedCount={unplacedAllIds.length}
+          unplacedCount={unplacedInSelectedWorkspaceIds.length}
           onSelect={(sel) => {
             setSelection(sel);
             if (sel.type !== 'none') setInspectorOpen(true);
           }}
           onViewportCommit={handleViewportCommit}
           onCommitCanvas={mutateActiveCanvas}
+          onRenameSessionTitle={handleRenameSessionTitle}
           onUpdateNoteText={(sid, noteText) => handleUpdateNote(sid, { note: noteText })}
+          onUpdateCustomNode={handleUpdateCustomNode}
+          onCreateCustomNodeAt={createCustomNodeAt}
           onOpenSession={handleOpenSession}
           onWrapSelectedNodes={handleCreateOrWrapFrame}
           onWrapNodeIds={wrapNodeIdsInFrame}
@@ -1164,7 +1338,7 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
           onReverseEdge={handleReverseEdge}
           onDeleteEdge={handleDeleteEdge}
           onDropSession={(sid, wx, wy) => addSessionNode(sid, wx, wy)}
-          onImportAllUnplaced={() => handleBatchAddToCanvas(unplacedAllIds)}
+          onImportAllUnplaced={() => handleBatchAddToCanvas(unplacedInSelectedWorkspaceIds)}
           onAutoLayout={handleAutoLayout}
           onFitView={handleFitView}
           containerRef={canvasContainerRef}
@@ -1178,6 +1352,8 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
             notes={state.notes}
             onClose={() => setInspectorOpen(false)}
             onUpdateNote={handleUpdateNote}
+            onRenameSessionTitle={handleRenameSessionTitle}
+            onUpdateCustomNode={handleUpdateCustomNode}
             onOpenSession={handleOpenSession}
             onRemoveNodes={handleRemoveNodes}
             onDetachNodeFromFrame={handleDetachNodeFromFrame}
@@ -1244,22 +1420,22 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
           <div className="cf-modal" onClick={(e) => e.stopPropagation()}>
             <h4>新建 DSH 对话并添加到画布</h4>
             <div className="cf-field">
-              <div className="cf-field-label">卡片备注（推荐，固定显示）</div>
+              <div className="cf-field-label">对话名称（标题，可选）</div>
               <input
                 className="cf-input"
                 autoFocus
-                placeholder="例如：排查接口超时问题"
-                value={newSessNote}
-                onChange={(e) => setNewSessNote(e.target.value)}
+                placeholder="例如：排查接口超时问题（留空由 DSH 自动生成）"
+                value={newSessTitle}
+                onChange={(e) => setNewSessTitle(e.target.value)}
               />
             </div>
             <div className="cf-field">
-              <div className="cf-field-label">会话标题（可选）</div>
+              <div className="cf-field-label">卡片备注（显示在标题下方，可选）</div>
               <input
                 className="cf-input"
-                placeholder="留空则由 DSH 自动生成"
-                value={newSessTitle}
-                onChange={(e) => setNewSessTitle(e.target.value)}
+                placeholder="例如：重点检查重试超时配置与连接池"
+                value={newSessNote}
+                onChange={(e) => setNewSessNote(e.target.value)}
               />
             </div>
             <div className="cf-field">

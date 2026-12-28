@@ -167,17 +167,30 @@ test('Host plugin registers DSH webServer routes, persists state, filters archiv
   assert.equal(initial.ok, true);
   assert.equal(initial.state.canvases.length, 1);
 
-  // 2. PUT state saves frames, nodes, edges, and custom notes
+  // 2. PUT state saves frames, nodes (including custom cards), edges, preferences, and custom notes
   const updatedState = {
     ...initial.state,
+    preferences: { selectedWorkspaceId: 'ws-1' },
     notes: {
       'sess-1': {
         sessionId: 'sess-1',
-        note: '阶段1：了解项目',
+        customTitle: '了解项目结构',
+        note: '先梳理插件机制',
         updatedAt: new Date().toISOString(),
       },
     },
   };
+  updatedState.canvases[0].nodes.push({
+    id: 'card-custom-1',
+    kind: 'custom',
+    title: '架构分析',
+    content: '拆分并行任务再回归测试',
+    color: 'amber',
+    x: 100,
+    y: 120,
+    width: 248,
+    height: 128,
+  });
   updatedState.canvases[0].frames.push({
     id: 'frame-1',
     title: '阶段2：并行排查问题',
@@ -205,10 +218,13 @@ test('Host plugin registers DSH webServer routes, persists state, filters archiv
   assert.equal(resPut.status, 200);
   assert.equal(resPut.json().ok, true);
 
-  // 3. GET state reloads persisted custom notes & frame connections
+  // 3. GET state reloads persisted preferences, custom cards, remarks & frame connections
   const res2 = createMockResponse();
   await stateHandler(createMockRequest('GET', '/conversation-flow/state'), res2);
-  assert.equal(res2.json().state.notes['sess-1'].note, '阶段1：了解项目');
+  assert.equal(res2.json().state.preferences.selectedWorkspaceId, 'ws-1');
+  assert.equal(res2.json().state.notes['sess-1'].customTitle, '了解项目结构');
+  assert.equal(res2.json().state.notes['sess-1'].note, '先梳理插件机制');
+  assert.equal(res2.json().state.canvases[0].nodes[0].kind, 'custom');
   assert.equal(res2.json().state.canvases[0].frames[0].title, '阶段2：并行排查问题');
   assert.equal(res2.json().state.canvases[0].edges[0].targetType, 'frame');
 
@@ -248,6 +264,21 @@ test('Host plugin registers DSH webServer routes, persists state, filters archiv
   assert.equal(resCreate.status, 200);
   assert.equal(resCreate.json().session.displayTitle, 'Verify release');
   assert.equal(createdSessions[0].title, 'Verify release');
+
+  // 5b. POST /conversation-flow/sessions/rename renames a DSH session
+  assert.ok(routes.has('/conversation-flow/sessions/rename'), 'rename route registered');
+  const renameHandler = routes.get('/conversation-flow/sessions/rename');
+  const resRename = createMockResponse();
+  await renameHandler(
+    createMockRequest('POST', '/conversation-flow/sessions/rename', {
+      sessionId: 'sess-new-1',
+      title: 'Renamed Session Title',
+    }),
+    resRename,
+  );
+  assert.equal(resRename.status, 200);
+  assert.equal(resRename.json().ok, true);
+  assert.equal(createdSessions[0].title, 'Renamed Session Title');
 
   // 6. Disposing Cordis effects cleans up all webServer routes
   for (const cleanup of effectCleanups) cleanup();
@@ -305,11 +336,12 @@ test('Client bundle adheres to DSH __ModuleLoader__ envelope and registers sideb
     assert.equal(typeof loadedModule.apply, 'function');
 
     const registeredSlots = [];
+    const injectedSlotNames = [];
     const cleanups = [];
     const mockClientCtx = {
       slots: {
         inject(slotName, factory) {
-          assert.equal(slotName, 'sidebar.panellist');
+          injectedSlotNames.push(slotName);
           const off = factory();
           return () => off?.();
         },
@@ -334,6 +366,11 @@ test('Client bundle adheres to DSH __ModuleLoader__ envelope and registers sideb
     const names = registeredSlots.map((r) => r.desc?.name).filter(Boolean);
     assert.ok(names.includes('main'), 'registered full-page main panel slot');
     assert.ok(names.includes('sidebar.panellist'), 'registered left sidebar panellist row');
+    assert.ok(
+      names.includes('conversation.session.header.actions'),
+      'registered conversation header back-to-canvas close button',
+    );
+    assert.ok(injectedSlotNames.includes('conversation.session.header.actions'));
 
     const rowSlot = registeredSlots.find((r) => r.desc?.name === 'sidebar.panellist');
     assert.equal(rowSlot.desc.id, 'conversation-flow');

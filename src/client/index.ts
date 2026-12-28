@@ -65,6 +65,7 @@ interface LocaleServiceLike {
 
 interface ClientContextLike {
   slots: SlotsServiceLike;
+  inject?(deps: string[], callback: (scoped: ClientContextLike) => void): void;
   effect(callback: () => void | (() => void), label?: string): void;
   get?<T = unknown>(serviceName: string): T | undefined;
   sessions?: SessionsServiceLike;
@@ -163,8 +164,137 @@ function readClientSessions(
   return result;
 }
 
-function createBridge(ctx: ClientContextLike): DshClientBridge {
-  return {
+function FlowNavIcon({ size = 16 }: { size?: number }) {
+  return React.createElement(
+    'svg',
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.85,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+    },
+    React.createElement('rect', { x: 2, y: 8.5, width: 5, height: 7, rx: 1.5 }),
+    React.createElement('rect', {
+      x: 9.5,
+      y: 3,
+      width: 6.5,
+      height: 18,
+      rx: 2,
+      strokeDasharray: '3 2',
+    }),
+    React.createElement('rect', { x: 18.5, y: 8.5, width: 3.5, height: 7, rx: 1.2 }),
+    React.createElement('path', { d: 'M7 12h2.5M16 12h2.5' }),
+  );
+}
+
+function CloseIcon({ size = 13 }: { size?: number }) {
+  return React.createElement(
+    'svg',
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 2.2,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+    },
+    React.createElement('path', { d: 'M18 6 6 18M6 6l12 12' }),
+  );
+}
+
+class CanvasErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { error: Error | null }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  render() {
+    if (this.state.error) {
+      return React.createElement(
+        'div',
+        { style: { padding: 24, color: 'var(--dsw-alias-state-error-primary, #ef4444)' } },
+        React.createElement('h3', null, 'Conversation Flow 渲染异常'),
+        React.createElement(
+          'pre',
+          { style: { whiteSpace: 'pre-wrap', fontSize: 12 } },
+          this.state.error.message,
+        ),
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function getNavLabel(ctx: ClientContextLike): string {
+  const locale = ctx.get?.<LocaleServiceLike>('locale') ?? ctx.locale;
+  const active = locale?.getSnapshot?.()?.active ?? '';
+  if (active.toLowerCase().startsWith('en')) return 'Flow Canvas';
+  return '对话画布';
+}
+
+export function apply(ctx: ClientContextLike): void {
+  // 1. Mount scoped CSS inside document.head, cleaned up on plugin dispose
+  ctx.effect(() => {
+    if (typeof document === 'undefined') return;
+    const style = document.createElement('style');
+    style.dataset.dshConversationFlow = 'true';
+    style.textContent = typeof __CF_INLINE_CSS__ === 'string' ? __CF_INLINE_CSS__ : '';
+    document.head.appendChild(style);
+    return () => {
+      style.remove();
+    };
+  }, 'conversation-flow: styles');
+
+  // Acquire layout service reactively (same pattern as dshmarket)
+  let layoutRef: LayoutServiceLike | undefined = ctx.get?.<LayoutServiceLike>('layout') ?? ctx.layout;
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['layout'], (scoped) => {
+      layoutRef = scoped.get?.<LayoutServiceLike>('layout') ?? scoped.layout;
+    });
+  }
+
+  const getLayout = () => layoutRef ?? ctx.get?.<LayoutServiceLike>('layout') ?? ctx.layout;
+
+  // Track when user jumped from Canvas -> Conversation so header button can highlight cleanly
+  let openedFromCanvasSessionId: string | null = null;
+  const navListeners = new Set<() => void>();
+  const notifyNav = () => {
+    for (const fn of navListeners) fn();
+  };
+
+  const openCanvasPanel = () => {
+    openedFromCanvasSessionId = null;
+    notifyNav();
+    const layout = getLayout();
+    if (typeof layout?.selectPanel === 'function') {
+      layout.selectPanel(PANEL_ID);
+      return;
+    }
+    // DOM fallback: trigger sidebar panellist button if layout service wasn't injected
+    if (typeof document !== 'undefined') {
+      const btn = document.querySelector(
+        `[data-panel-id="${PANEL_ID}"], [data-slot-id="${PANEL_ID}"]`,
+      ) as HTMLElement | null;
+      btn?.click();
+    }
+  };
+
+  const bridge: DshClientBridge = {
     async loadState(): Promise<PersistedState | null> {
       try {
         const res = await fetch(apiUrl('/conversation-flow/state'), { method: 'GET' });
@@ -247,10 +377,30 @@ function createBridge(ctx: ClientContextLike): DshClientBridge {
       }
     },
 
+    async renameSession(sessionId: string, title: string) {
+      try {
+        const res = await fetch(apiUrl('/conversation-flow/sessions/rename'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId, title }),
+        });
+        const data = (await res.json()) as { ok?: boolean; error?: string };
+        if (!res.ok || !data?.ok) {
+          return { ok: false, error: data?.error || `HTTP ${res.status}` };
+        }
+        return { ok: true };
+      } catch (err: unknown) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+
     openSession(sessionId: string): boolean {
-      const layout = ctx.get?.<LayoutServiceLike>('layout') ?? ctx.layout;
+      const layout = getLayout();
       const uiWorkspace = ctx.get?.<UiWorkspaceServiceLike>('uiWorkspace') ?? ctx.uiWorkspace;
       const sessionsSvc = ctx.get?.<SessionsServiceLike>('sessions') ?? ctx.sessions;
+
+      openedFromCanvasSessionId = sessionId;
+      notifyNav();
 
       try {
         if (layout?.panelInfo?.getSnapshot?.().activePanelId === PANEL_ID) {
@@ -275,88 +425,19 @@ function createBridge(ctx: ClientContextLike): DshClientBridge {
       return false;
     },
   };
-}
-
-function FlowNavIcon({ size = 16 }: { size?: number }) {
-  return React.createElement(
-    'svg',
-    {
-      width: size,
-      height: size,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.85,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': 'true',
-    },
-    React.createElement('rect', { x: 2, y: 8.5, width: 5, height: 7, rx: 1.5 }),
-    React.createElement('rect', {
-      x: 9.5,
-      y: 3,
-      width: 6.5,
-      height: 18,
-      rx: 2,
-      strokeDasharray: '3 2',
-    }),
-    React.createElement('rect', { x: 18.5, y: 8.5, width: 3.5, height: 7, rx: 1.2 }),
-    React.createElement('path', { d: 'M7 12h2.5M16 12h2.5' }),
-  );
-}
-
-class CanvasErrorBoundary extends React.Component<
-  { children: React.ReactNode },
-  { error: Error | null }
-> {
-  constructor(props: { children: React.ReactNode }) {
-    super(props);
-    this.state = { error: null };
-  }
-
-  static getDerivedStateFromError(error: Error) {
-    return { error };
-  }
-
-  render() {
-    if (this.state.error) {
-      return React.createElement(
-        'div',
-        { style: { padding: 24, color: 'var(--dsw-alias-state-error-primary, #ef4444)' } },
-        React.createElement('h3', null, 'Conversation Flow 渲染异常'),
-        React.createElement('pre', { style: { whiteSpace: 'pre-wrap', fontSize: 12 } }, this.state.error.message),
-      );
-    }
-    return this.props.children;
-  }
-}
-
-function getNavLabel(ctx: ClientContextLike): string {
-  const locale = ctx.get?.<LocaleServiceLike>('locale') ?? ctx.locale;
-  const active = locale?.getSnapshot?.()?.active ?? '';
-  if (active.toLowerCase().startsWith('en')) return 'Flow Canvas';
-  return '对话画布';
-}
-
-export function apply(ctx: ClientContextLike): void {
-  // 1. Mount scoped CSS inside document.head, cleaned up on plugin dispose
-  ctx.effect(() => {
-    if (typeof document === 'undefined') return;
-    const style = document.createElement('style');
-    style.dataset.dshConversationFlow = 'true';
-    style.textContent = typeof __CF_INLINE_CSS__ === 'string' ? __CF_INLINE_CSS__ : '';
-    document.head.appendChild(style);
-    return () => {
-      style.remove();
-    };
-  }, 'conversation-flow: styles');
-
-  const bridge = createBridge(ctx);
 
   const CanvasPanel: React.FC = () =>
     React.createElement(
       'div',
-      { style: { width: '100%', height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 } },
+      {
+        style: {
+          width: '100%',
+          height: '100%',
+          display: 'flex',
+          flexDirection: 'column',
+          minHeight: 0,
+        },
+      },
       React.createElement(CanvasErrorBoundary, null, React.createElement(App, { bridge })),
     );
 
@@ -383,7 +464,7 @@ export function apply(ctx: ClientContextLike): void {
 
       return () => {
         try {
-          const layout = ctx.get?.<LayoutServiceLike>('layout') ?? ctx.layout;
+          const layout = getLayout();
           if (layout?.panelInfo?.getSnapshot?.().activePanelId === PANEL_ID) {
             layout.selectPanel?.(null);
           }
@@ -395,4 +476,75 @@ export function apply(ctx: ClientContextLike): void {
       };
     });
   }, 'conversation-flow: sidebar.panellist & main panel');
+
+  // 3. Register a quick "返回画布" close button in the top-right of the conversation header!
+  const BackToCanvasHeaderButton: React.FC<{ sessionId?: string }> = (props) => {
+    const [, bump] = React.useState(0);
+    React.useEffect(() => {
+      const fn = () => bump((n) => n + 1);
+      navListeners.add(fn);
+      return () => {
+        navListeners.delete(fn);
+      };
+    }, []);
+
+    const isFromCanvas =
+      openedFromCanvasSessionId !== null &&
+      (!props?.sessionId || props.sessionId === openedFromCanvasSessionId);
+
+    const locale = ctx.get?.<LocaleServiceLike>('locale') ?? ctx.locale;
+    const isEn = (locale?.getSnapshot?.()?.active ?? '').toLowerCase().startsWith('en');
+    const label = isEn ? 'Back to Canvas' : '返回画布';
+
+    return React.createElement(
+      'button',
+      {
+        type: 'button',
+        'data-cf-back-to-canvas': 'true',
+        title: isEn ? 'Close conversation view and return to Flow Canvas' : '关闭当前会话视图并返回对话画布',
+        onClick: (e: React.MouseEvent) => {
+          e.stopPropagation();
+          openCanvasPanel();
+        },
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 5,
+          height: 26,
+          padding: '0 9px',
+          borderRadius: 7,
+          border: isFromCanvas
+            ? '1px solid var(--dsw-alias-brand-primary, #3b82f6)'
+            : '1px solid var(--dsw-alias-border-l2, rgba(148,163,184,0.32))',
+          background: isFromCanvas
+            ? 'rgba(59, 130, 246, 0.12)'
+            : 'var(--dsw-alias-bg-layer-1, transparent)',
+          color: isFromCanvas
+            ? 'var(--dsw-alias-brand-primary, #3b82f6)'
+            : 'var(--dsw-alias-label-secondary, inherit)',
+          fontSize: 12,
+          fontWeight: 500,
+          cursor: 'pointer',
+          whiteSpace: 'nowrap',
+          lineHeight: 1,
+        },
+      },
+      React.createElement(FlowNavIcon, { size: 13 }),
+      React.createElement('span', null, label),
+      React.createElement(CloseIcon, { size: 12 }),
+    );
+  };
+
+  ctx.effect(() => {
+    return ctx.slots.inject('conversation.session.header.actions', () => {
+      return ctx.slots.register(
+        {
+          name: 'conversation.session.header.actions',
+          id: 'conversation-flow-back-to-canvas',
+          order: 999,
+        },
+        BackToCanvasHeaderButton,
+      );
+    });
+  }, 'conversation-flow: conversation header return button');
 }

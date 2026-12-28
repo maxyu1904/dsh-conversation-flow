@@ -41,6 +41,7 @@ export function createDefaultState(): PersistedState {
     canvases: [initialCanvas],
     notes: {},
     sessionCache: {},
+    preferences: {},
   };
 }
 
@@ -89,6 +90,15 @@ export function normalizeState(raw: unknown): PersistedState {
     sessionCache:
       obj.sessionCache && typeof obj.sessionCache === 'object'
         ? (obj.sessionCache as Record<string, DshSession>)
+        : {},
+    preferences:
+      obj.preferences && typeof obj.preferences === 'object'
+        ? {
+            selectedWorkspaceId:
+              typeof obj.preferences.selectedWorkspaceId === 'string'
+                ? obj.preferences.selectedWorkspaceId
+                : undefined,
+          }
         : {},
   };
 }
