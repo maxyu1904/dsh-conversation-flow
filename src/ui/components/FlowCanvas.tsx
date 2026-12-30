@@ -78,7 +78,7 @@ interface FlowCanvasProps {
   onCreateFrameAt: (worldX: number, worldY: number) => void;
   onRemoveNodes: (nodeIds: string[]) => void;
   onDetachNodeFromFrame: (nodeId: string) => void;
-  onArrangeFrame: (frameId: string, direction: 'vertical' | 'horizontal') => void;
+  onArrangeFrame: (frameId: string, direction: 'auto' | 'vertical' | 'horizontal') => void;
   onUngroupFrame: (frameId: string) => void;
   onDeleteFrameWithNodes: (frameId: string) => void;
   onUpdateEdge: (edgeId: string, patch: Partial<CanvasEdge>) => void;
@@ -1154,9 +1154,9 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                       className="cf-mini-btn"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onArrangeFrame(frame.id, 'vertical');
+                        onArrangeFrame(frame.id, 'auto');
                       }}
-                      title="自动整齐排列框内并行卡片"
+                      title="按内部连线关系自动整齐排列框内卡片"
                     >
                       <Rows size={12} />
                     </button>

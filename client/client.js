@@ -1805,7 +1805,7 @@ var import_react6 = require("react");
 
 // src/ui/geometry.ts
 var DEFAULT_NODE_WIDTH = 248;
-var DEFAULT_NODE_HEIGHT = 104;
+var DEFAULT_NODE_HEIGHT = 116;
 var COLLAPSED_FRAME_HEIGHT = 76;
 var FRAME_HEADER_HEIGHT = 46;
 var FRAME_PADDING = 22;
@@ -2007,45 +2007,224 @@ function findContainingFrame(node, frames) {
   }
   return best;
 }
+function computeTopologicalRanks(nodeIds, edges) {
+  const idSet = new Set(nodeIds);
+  const adj = /* @__PURE__ */ new Map();
+  const inDeg = /* @__PURE__ */ new Map();
+  for (const id of nodeIds) {
+    adj.set(id, []);
+    inDeg.set(id, 0);
+  }
+  for (const e of edges) {
+    if (!idSet.has(e.source) || !idSet.has(e.target) || e.source === e.target) continue;
+    adj.get(e.source).push({ id: e.id, target: e.target });
+    inDeg.set(e.target, (inDeg.get(e.target) ?? 0) + 1);
+  }
+  const startOrder = [...nodeIds].sort((a, b) => (inDeg.get(a) ?? 0) - (inDeg.get(b) ?? 0));
+  const state = /* @__PURE__ */ new Map();
+  const backEdgeIds = /* @__PURE__ */ new Set();
+  const dfs = (u) => {
+    state.set(u, 1);
+    for (const edge of adj.get(u) ?? []) {
+      const st = state.get(edge.target) ?? 0;
+      if (st === 1) {
+        backEdgeIds.add(edge.id);
+      } else if (st === 0) {
+        dfs(edge.target);
+      }
+    }
+    state.set(u, 2);
+  };
+  for (const id of startOrder) {
+    if ((state.get(id) ?? 0) === 0) dfs(id);
+  }
+  const dagAdj = /* @__PURE__ */ new Map();
+  const dagInDeg = /* @__PURE__ */ new Map();
+  for (const id of nodeIds) {
+    dagAdj.set(id, /* @__PURE__ */ new Set());
+    dagInDeg.set(id, 0);
+  }
+  for (const e of edges) {
+    if (backEdgeIds.has(e.id)) continue;
+    if (!idSet.has(e.source) || !idSet.has(e.target) || e.source === e.target) continue;
+    if (!dagAdj.get(e.source).has(e.target)) {
+      dagAdj.get(e.source).add(e.target);
+      dagInDeg.set(e.target, (dagInDeg.get(e.target) ?? 0) + 1);
+    }
+  }
+  const ranks = /* @__PURE__ */ new Map();
+  const queue = [];
+  for (const id of nodeIds) {
+    ranks.set(id, 0);
+    if ((dagInDeg.get(id) ?? 0) === 0) {
+      queue.push(id);
+    }
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const u = queue[head++];
+    const r = ranks.get(u) ?? 0;
+    for (const v of dagAdj.get(u) ?? []) {
+      ranks.set(v, Math.max(ranks.get(v) ?? 0, r + 1));
+      const nextIn = (dagInDeg.get(v) ?? 1) - 1;
+      dagInDeg.set(v, nextIn);
+      if (nextIn === 0) queue.push(v);
+    }
+  }
+  return { ranks, backEdgeIds };
+}
+function layoutFrameSubgraph(frame, members, allEdges) {
+  const edgePortOverrides = /* @__PURE__ */ new Map();
+  if (members.length === 0) {
+    return { frame, nodes: [], edgePortOverrides };
+  }
+  const memberIds = new Set(members.map((m) => m.id));
+  const internalEdges = allEdges.filter(
+    (e) => e.sourceType === "node" && e.targetType === "node" && memberIds.has(e.sourceId) && memberIds.has(e.targetId) && e.sourceId !== e.targetId
+  );
+  if (internalEdges.length === 0) {
+    const arranged = arrangeFrameMembers(frame, members, "vertical");
+    return {
+      frame: { ...arranged.frame, collapsed: frame.collapsed },
+      nodes: arranged.nodes,
+      edgePortOverrides
+    };
+  }
+  const sortedMembers = [...members].sort((a, b) => a.y - b.y || a.x - b.x);
+  const memberById = new Map(sortedMembers.map((m) => [m.id, m]));
+  const { ranks } = computeTopologicalRanks(
+    sortedMembers.map((m) => m.id),
+    internalEdges.map((e) => ({ id: e.id, source: e.sourceId, target: e.targetId }))
+  );
+  const rowsMap = /* @__PURE__ */ new Map();
+  for (const m of sortedMembers) {
+    const r = ranks.get(m.id) ?? 0;
+    if (!rowsMap.has(r)) rowsMap.set(r, []);
+    rowsMap.get(r).push(m);
+  }
+  const sortedRanks = Array.from(rowsMap.keys()).sort((a, b) => a - b);
+  const colGap = 44;
+  const rowGap = 62;
+  const colIndexById = /* @__PURE__ */ new Map();
+  const parentsById = /* @__PURE__ */ new Map();
+  for (const e of internalEdges) {
+    const sr = ranks.get(e.sourceId) ?? 0;
+    const tr = ranks.get(e.targetId) ?? 0;
+    if (tr > sr) {
+      if (!parentsById.has(e.targetId)) parentsById.set(e.targetId, []);
+      parentsById.get(e.targetId).push(e.sourceId);
+    }
+  }
+  const orderedRows = [];
+  for (const r of sortedRanks) {
+    const row = [...rowsMap.get(r)];
+    row.sort((a, b) => {
+      const pa = parentsById.get(a.id) ?? [];
+      const pb = parentsById.get(b.id) ?? [];
+      const avgA = pa.length > 0 ? pa.reduce((s, id) => s + (colIndexById.get(id) ?? 0), 0) / pa.length : a.x;
+      const avgB = pb.length > 0 ? pb.reduce((s, id) => s + (colIndexById.get(id) ?? 0), 0) / pb.length : b.x;
+      return avgA - avgB || a.x - b.x;
+    });
+    row.forEach((n, idx) => colIndexById.set(n.id, idx));
+    orderedRows.push(row);
+  }
+  const rowWidths = orderedRows.map(
+    (row) => row.reduce((sum, n) => sum + n.width, 0) + Math.max(0, row.length - 1) * colGap
+  );
+  const maxRowWidth = Math.max(252, ...rowWidths);
+  const innerLeft = frame.x + FRAME_PADDING;
+  let cursorY = frame.y + FRAME_HEADER_HEIGHT + 16;
+  const placedNodes = [];
+  const placedById = /* @__PURE__ */ new Map();
+  orderedRows.forEach((row, rowIdx) => {
+    const rowW = rowWidths[rowIdx];
+    let cursorX = innerLeft + Math.round((maxRowWidth - rowW) / 2);
+    let maxRowH = 0;
+    for (const node of row) {
+      const placed = {
+        ...node,
+        x: Math.round(cursorX),
+        y: Math.round(cursorY),
+        frameId: frame.id
+      };
+      placedNodes.push(placed);
+      placedById.set(placed.id, placed);
+      cursorX += node.width + colGap;
+      maxRowH = Math.max(maxRowH, node.height);
+    }
+    cursorY += maxRowH + rowGap;
+  });
+  const frameWidth = Math.max(296, Math.round(maxRowWidth + FRAME_PADDING * 2));
+  const frameHeight = Math.max(
+    180,
+    Math.round(cursorY - rowGap - frame.y + FRAME_PADDING + 4)
+  );
+  for (const e of internalEdges) {
+    const sr = ranks.get(e.sourceId) ?? 0;
+    const tr = ranks.get(e.targetId) ?? 0;
+    if (tr > sr) {
+      edgePortOverrides.set(e.id, { sourcePort: "bottom", targetPort: "top" });
+    } else if (tr === sr) {
+      const sn = placedById.get(e.sourceId) ?? memberById.get(e.sourceId);
+      const tn = placedById.get(e.targetId) ?? memberById.get(e.targetId);
+      if (sn && tn && tn.x >= sn.x) {
+        edgePortOverrides.set(e.id, { sourcePort: "right", targetPort: "left" });
+      } else {
+        edgePortOverrides.set(e.id, { sourcePort: "left", targetPort: "right" });
+      }
+    } else {
+      edgePortOverrides.set(e.id, { sourcePort: "right", targetPort: "right" });
+    }
+  }
+  return {
+    frame: {
+      ...frame,
+      width: frameWidth,
+      height: frameHeight,
+      collapsed: frame.collapsed
+    },
+    nodes: placedNodes,
+    edgePortOverrides
+  };
+}
 function autoLayoutCanvas(canvas) {
   const nextFramesMap = /* @__PURE__ */ new Map();
   const nextNodesMap = /* @__PURE__ */ new Map();
+  const internalEdgePorts = /* @__PURE__ */ new Map();
   for (const n of canvas.nodes) nextNodesMap.set(n.id, { ...n });
   for (const f of canvas.frames) {
     const members = canvas.nodes.filter((n) => n.frameId === f.id);
     if (members.length > 0) {
-      const arranged = arrangeFrameMembers(f, members, "vertical");
-      nextFramesMap.set(f.id, { ...arranged.frame, collapsed: f.collapsed });
+      const arranged = layoutFrameSubgraph(f, members, canvas.edges);
+      nextFramesMap.set(f.id, arranged.frame);
       for (const m of arranged.nodes) nextNodesMap.set(m.id, m);
+      for (const [edgeId, ports] of arranged.edgePortOverrides) {
+        internalEdgePorts.set(edgeId, ports);
+      }
     } else {
       nextFramesMap.set(f.id, { ...f });
     }
   }
   const items = [];
-  const itemByKey = /* @__PURE__ */ new Map();
   for (const f of nextFramesMap.values()) {
     const rect = getEffectiveFrameRect(f);
-    const item = {
+    items.push({
       key: `frame:${f.id}`,
       kind: "frame",
       id: f.id,
       width: rect.width,
       height: rect.height
-    };
-    items.push(item);
-    itemByKey.set(item.key, item);
+    });
   }
   for (const n of nextNodesMap.values()) {
     if (n.frameId && nextFramesMap.has(n.frameId)) continue;
-    const item = {
+    items.push({
       key: `node:${n.id}`,
       kind: "node",
       id: n.id,
       width: n.width,
       height: n.height
-    };
-    items.push(item);
-    itemByKey.set(item.key, item);
+    });
   }
   const resolveStageKey = (type, id) => {
     if (type === "frame") {
@@ -2058,47 +2237,17 @@ function autoLayoutCanvas(canvas) {
     }
     return `node:${n.id}`;
   };
-  const adj = /* @__PURE__ */ new Map();
-  const inDeg = /* @__PURE__ */ new Map();
-  for (const item of items) {
-    adj.set(item.key, /* @__PURE__ */ new Set());
-    inDeg.set(item.key, 0);
-  }
+  const stageEdges = [];
   for (const edge of canvas.edges) {
     const src = resolveStageKey(edge.sourceType, edge.sourceId);
     const dst = resolveStageKey(edge.targetType, edge.targetId);
     if (!src || !dst || src === dst) continue;
-    if (!adj.get(src).has(dst)) {
-      adj.get(src).add(dst);
-      inDeg.set(dst, (inDeg.get(dst) ?? 0) + 1);
-    }
+    stageEdges.push({ id: edge.id, source: src, target: dst });
   }
-  const rank = /* @__PURE__ */ new Map();
-  const queue = [];
-  for (const item of items) {
-    rank.set(item.key, 0);
-    if ((inDeg.get(item.key) ?? 0) === 0) {
-      queue.push(item.key);
-    }
-  }
-  const visited = /* @__PURE__ */ new Set();
-  let head = 0;
-  while (head < queue.length) {
-    const u = queue[head++];
-    visited.add(u);
-    const r = rank.get(u) ?? 0;
-    for (const v of adj.get(u) ?? []) {
-      rank.set(v, Math.max(rank.get(v) ?? 0, r + 1));
-      const nextIn = (inDeg.get(v) ?? 1) - 1;
-      inDeg.set(v, nextIn);
-      if (nextIn === 0) queue.push(v);
-    }
-  }
-  for (const item of items) {
-    if (!visited.has(item.key)) {
-      rank.set(item.key, Math.max(0, rank.get(item.key) ?? 0));
-    }
-  }
+  const { ranks: rank } = computeTopologicalRanks(
+    items.map((it) => it.key),
+    stageEdges
+  );
   const columns = /* @__PURE__ */ new Map();
   for (const item of items) {
     const col = rank.get(item.key) ?? 0;
@@ -2109,17 +2258,21 @@ function autoLayoutCanvas(canvas) {
   const colGap = 110;
   const rowGap = 36;
   let currentX = 80;
-  for (const colRank of sortedRanks) {
+  const colHeights = sortedRanks.map((colRank) => {
     const colItems = columns.get(colRank);
-    const totalHeight = colItems.reduce((sum, it) => sum + it.height, 0) + Math.max(0, colItems.length - 1) * rowGap;
-    let currentY = Math.round(280 - totalHeight / 2);
-    if (currentY < 60) currentY = 60;
+    return colItems.reduce((sum, it) => sum + it.height, 0) + Math.max(0, colItems.length - 1) * rowGap;
+  });
+  const maxColHeight = Math.max(240, ...colHeights);
+  sortedRanks.forEach((colRank, colIdx) => {
+    const colItems = columns.get(colRank);
+    const totalHeight = colHeights[colIdx];
+    let currentY = Math.round(60 + (maxColHeight - totalHeight) / 2);
     let maxColWidth = 0;
     for (const it of colItems) {
       if (it.kind === "frame") {
         const frame = nextFramesMap.get(it.id);
-        const dx = currentX - frame.x;
-        const dy = currentY - frame.y;
+        const dx = Math.round(currentX - frame.x);
+        const dy = Math.round(currentY - frame.y);
         frame.x = Math.round(currentX);
         frame.y = Math.round(currentY);
         for (const n of nextNodesMap.values()) {
@@ -2137,38 +2290,42 @@ function autoLayoutCanvas(canvas) {
       maxColWidth = Math.max(maxColWidth, it.width);
     }
     currentX += maxColWidth + colGap;
-  }
+  });
+  const laidOutCanvas = {
+    ...canvas,
+    nodes: Array.from(nextNodesMap.values()),
+    frames: Array.from(nextFramesMap.values())
+  };
+  const endpointIdx = buildEndpointIndex(laidOutCanvas);
   const nextEdges = canvas.edges.map((e) => {
-    const srcRect = getEndpointRect(
-      {
-        ...canvas,
-        nodes: Array.from(nextNodesMap.values()),
-        frames: Array.from(nextFramesMap.values())
-      },
-      e.sourceType,
-      e.sourceId
-    );
-    const dstRect = getEndpointRect(
-      {
-        ...canvas,
-        nodes: Array.from(nextNodesMap.values()),
-        frames: Array.from(nextFramesMap.values())
-      },
-      e.targetType,
-      e.targetId
-    );
+    const internalOverride = internalEdgePorts.get(e.id);
+    if (internalOverride) {
+      return {
+        ...e,
+        sourcePort: internalOverride.sourcePort,
+        targetPort: internalOverride.targetPort
+      };
+    }
+    const srcRect = getEndpointRectIndexed(endpointIdx, e.sourceType, e.sourceId);
+    const dstRect = getEndpointRectIndexed(endpointIdx, e.targetType, e.targetId);
     if (!srcRect || !dstRect) return e;
     const srcCx = srcRect.x + srcRect.width / 2;
     const dstCx = dstRect.x + dstRect.width / 2;
+    const srcCy = srcRect.y + srcRect.height / 2;
+    const dstCy = dstRect.y + dstRect.height / 2;
     if (dstCx >= srcCx + 40) {
       return { ...e, sourcePort: "right", targetPort: "left" };
     }
-    return e;
+    if (srcCx >= dstCx + 40) {
+      return { ...e, sourcePort: "left", targetPort: "right" };
+    }
+    if (dstCy >= srcCy) {
+      return { ...e, sourcePort: "bottom", targetPort: "top" };
+    }
+    return { ...e, sourcePort: "top", targetPort: "bottom" };
   });
   return {
-    ...canvas,
-    nodes: Array.from(nextNodesMap.values()),
-    frames: Array.from(nextFramesMap.values()),
+    ...laidOutCanvas,
     edges: nextEdges,
     updatedAt: (/* @__PURE__ */ new Date()).toISOString()
   };
@@ -3072,9 +3229,9 @@ var FlowCanvas = ({
                                   className: "cf-mini-btn",
                                   onClick: (e) => {
                                     e.stopPropagation();
-                                    onArrangeFrame(frame.id, "vertical");
+                                    onArrangeFrame(frame.id, "auto");
                                   },
-                                  title: "\u81EA\u52A8\u6574\u9F50\u6392\u5217\u6846\u5185\u5E76\u884C\u5361\u7247",
+                                  title: "\u6309\u5185\u90E8\u8FDE\u7EBF\u5173\u7CFB\u81EA\u52A8\u6574\u9F50\u6392\u5217\u6846\u5185\u5361\u7247",
                                   children: /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(Rows2, { size: 12 })
                                 }
                               ),
@@ -4282,7 +4439,7 @@ var App = ({ bridge }) => {
         x,
         y,
         width: DEFAULT_NODE_WIDTH,
-        height: DEFAULT_NODE_HEIGHT + 12,
+        height: DEFAULT_NODE_HEIGHT,
         frameId: null
       };
       const snapshot = sessionsById.get(sessionId);
@@ -4329,7 +4486,7 @@ var App = ({ bridge }) => {
         const cy = el ? (el.clientHeight / 2 - vp.y) / vp.zoom : 200;
         const offset = curCanvas.nodes.length % 6 * 24;
         x = Math.round(cx - DEFAULT_NODE_WIDTH / 2 + offset);
-        y = Math.round(cy - 64 + offset);
+        y = Math.round(cy - DEFAULT_NODE_HEIGHT / 2 + offset);
       }
       const customCount = curCanvas.nodes.filter((n) => isCustomNode(n)).length + 1;
       const newNode = {
@@ -4342,7 +4499,7 @@ var App = ({ bridge }) => {
         x: Math.round(x),
         y: Math.round(y),
         width: DEFAULT_NODE_WIDTH,
-        height: 128,
+        height: DEFAULT_NODE_HEIGHT,
         frameId: null
       };
       mutateActiveCanvas((c) => {
@@ -4404,9 +4561,9 @@ var App = ({ bridge }) => {
               kind: "session",
               sessionId: sid,
               x: 80 + i % cols * (DEFAULT_NODE_WIDTH + 48),
-              y: baseY + Math.floor(i / cols) * (DEFAULT_NODE_HEIGHT + 44),
+              y: baseY + Math.floor(i / cols) * (DEFAULT_NODE_HEIGHT + 36),
               width: DEFAULT_NODE_WIDTH,
-              height: DEFAULT_NODE_HEIGHT + 12,
+              height: DEFAULT_NODE_HEIGHT,
               frameId: null
             }));
             return {
@@ -4630,6 +4787,20 @@ var App = ({ bridge }) => {
         const frame = c.frames.find((f) => f.id === frameId);
         if (!frame) return c;
         const members = c.nodes.filter((n) => n.frameId === frameId);
+        if (direction === "auto") {
+          const arranged2 = layoutFrameSubgraph(frame, members, c.edges);
+          const byId2 = new Map(arranged2.nodes.map((n) => [n.id, n]));
+          return {
+            ...c,
+            frames: c.frames.map((f) => f.id === frameId ? { ...arranged2.frame, collapsed: false } : f),
+            nodes: c.nodes.map((n) => byId2.get(n.id) ?? n),
+            edges: c.edges.map((e) => {
+              const ov = arranged2.edgePortOverrides.get(e.id);
+              return ov ? { ...e, sourcePort: ov.sourcePort, targetPort: ov.targetPort } : e;
+            }),
+            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+          };
+        }
         const arranged = arrangeFrameMembers(frame, members, direction);
         const byId = new Map(arranged.nodes.map((n) => [n.id, n]));
         return {
