@@ -25,6 +25,7 @@ import {
   expandFrameToContainNode,
   findContainingFrame,
   getEffectiveFrameRect,
+  layoutFrameSubgraph,
 } from './geometry.js';
 
 export interface DshClientBridge {
@@ -477,7 +478,7 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
         x,
         y,
         width: DEFAULT_NODE_WIDTH,
-        height: DEFAULT_NODE_HEIGHT + 12,
+        height: DEFAULT_NODE_HEIGHT,
         frameId: null,
       };
 
@@ -533,7 +534,7 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
         const cy = el ? (el.clientHeight / 2 - vp.y) / vp.zoom : 200;
         const offset = (curCanvas.nodes.length % 6) * 24;
         x = Math.round(cx - DEFAULT_NODE_WIDTH / 2 + offset);
-        y = Math.round(cy - 64 + offset);
+        y = Math.round(cy - DEFAULT_NODE_HEIGHT / 2 + offset);
       }
 
       const customCount = curCanvas.nodes.filter((n) => isCustomNode(n)).length + 1;
@@ -547,7 +548,7 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
         x: Math.round(x),
         y: Math.round(y),
         width: DEFAULT_NODE_WIDTH,
-        height: 128,
+        height: DEFAULT_NODE_HEIGHT,
         frameId: null,
       };
 
@@ -618,9 +619,9 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
               kind: 'session',
               sessionId: sid,
               x: 80 + (i % cols) * (DEFAULT_NODE_WIDTH + 48),
-              y: baseY + Math.floor(i / cols) * (DEFAULT_NODE_HEIGHT + 44),
+              y: baseY + Math.floor(i / cols) * (DEFAULT_NODE_HEIGHT + 36),
               width: DEFAULT_NODE_WIDTH,
-              height: DEFAULT_NODE_HEIGHT + 12,
+              height: DEFAULT_NODE_HEIGHT,
               frameId: null,
             }));
 
@@ -879,11 +880,25 @@ export const App: React.FC<{ bridge: DshClientBridge }> = ({ bridge }) => {
   );
 
   const handleArrangeFrame = useCallback(
-    (frameId: string, direction: 'vertical' | 'horizontal') => {
+    (frameId: string, direction: 'auto' | 'vertical' | 'horizontal') => {
       mutateActiveCanvas((c) => {
         const frame = c.frames.find((f) => f.id === frameId);
         if (!frame) return c;
         const members = c.nodes.filter((n) => n.frameId === frameId);
+        if (direction === 'auto') {
+          const arranged = layoutFrameSubgraph(frame, members, c.edges);
+          const byId = new Map(arranged.nodes.map((n) => [n.id, n]));
+          return {
+            ...c,
+            frames: c.frames.map((f) => (f.id === frameId ? { ...arranged.frame, collapsed: false } : f)),
+            nodes: c.nodes.map((n) => byId.get(n.id) ?? n),
+            edges: c.edges.map((e) => {
+              const ov = arranged.edgePortOverrides.get(e.id);
+              return ov ? { ...e, sourcePort: ov.sourcePort, targetPort: ov.targetPort } : e;
+            }),
+            updatedAt: new Date().toISOString(),
+          };
+        }
         const arranged = arrangeFrameMembers(frame, members, direction);
         const byId = new Map(arranged.nodes.map((n) => [n.id, n]));
         return {

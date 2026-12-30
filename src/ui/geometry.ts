@@ -1,5 +1,6 @@
 import type {
   Canvas,
+  CanvasEdge,
   CanvasFrame,
   CanvasNode,
   EndpointType,
@@ -19,7 +20,7 @@ export interface Point {
 }
 
 export const DEFAULT_NODE_WIDTH = 248;
-export const DEFAULT_NODE_HEIGHT = 104;
+export const DEFAULT_NODE_HEIGHT = 116;
 export const COLLAPSED_FRAME_HEIGHT = 76;
 export const FRAME_HEADER_HEIGHT = 46;
 export const FRAME_PADDING = 22;
@@ -287,22 +288,277 @@ export function findContainingFrame(
 }
 
 /**
+ * Computes cycle-safe topological ranks (0, 1, 2, ...) for a directed graph.
+ * Returns both the rank map and the set of back-edge IDs (if any cycle exists).
+ */
+function computeTopologicalRanks(
+  nodeIds: string[],
+  edges: Array<{ id: string; source: string; target: string }>,
+): { ranks: Map<string, number>; backEdgeIds: Set<string> } {
+  const idSet = new Set(nodeIds);
+  const adj = new Map<string, Array<{ id: string; target: string }>>();
+  const inDeg = new Map<string, number>();
+
+  for (const id of nodeIds) {
+    adj.set(id, []);
+    inDeg.set(id, 0);
+  }
+  for (const e of edges) {
+    if (!idSet.has(e.source) || !idSet.has(e.target) || e.source === e.target) continue;
+    adj.get(e.source)!.push({ id: e.id, target: e.target });
+    inDeg.set(e.target, (inDeg.get(e.target) ?? 0) + 1);
+  }
+
+  // Detect back-edges via DFS so even cyclic graphs (e.g. 1->2, 1->3, 2->4, 3->4, 4->1) get clean ranks.
+  // Start DFS from nodes with lowest in-degree first (preserving input order on ties).
+  const startOrder = [...nodeIds].sort((a, b) => (inDeg.get(a) ?? 0) - (inDeg.get(b) ?? 0));
+  const state = new Map<string, 0 | 1 | 2>(); // 0=unvisited, 1=visiting, 2=done
+  const backEdgeIds = new Set<string>();
+
+  const dfs = (u: string) => {
+    state.set(u, 1);
+    for (const edge of adj.get(u) ?? []) {
+      const st = state.get(edge.target) ?? 0;
+      if (st === 1) {
+        backEdgeIds.add(edge.id);
+      } else if (st === 0) {
+        dfs(edge.target);
+      }
+    }
+    state.set(u, 2);
+  };
+
+  for (const id of startOrder) {
+    if ((state.get(id) ?? 0) === 0) dfs(id);
+  }
+
+  // Build DAG (without back-edges) and run Kahn's longest-path rank assignment
+  const dagAdj = new Map<string, Set<string>>();
+  const dagInDeg = new Map<string, number>();
+  for (const id of nodeIds) {
+    dagAdj.set(id, new Set());
+    dagInDeg.set(id, 0);
+  }
+  for (const e of edges) {
+    if (backEdgeIds.has(e.id)) continue;
+    if (!idSet.has(e.source) || !idSet.has(e.target) || e.source === e.target) continue;
+    if (!dagAdj.get(e.source)!.has(e.target)) {
+      dagAdj.get(e.source)!.add(e.target);
+      dagInDeg.set(e.target, (dagInDeg.get(e.target) ?? 0) + 1);
+    }
+  }
+
+  const ranks = new Map<string, number>();
+  const queue: string[] = [];
+  for (const id of nodeIds) {
+    ranks.set(id, 0);
+    if ((dagInDeg.get(id) ?? 0) === 0) {
+      queue.push(id);
+    }
+  }
+
+  let head = 0;
+  while (head < queue.length) {
+    const u = queue[head++];
+    const r = ranks.get(u) ?? 0;
+    for (const v of dagAdj.get(u) ?? []) {
+      ranks.set(v, Math.max(ranks.get(v) ?? 0, r + 1));
+      const nextIn = (dagInDeg.get(v) ?? 1) - 1;
+      dagInDeg.set(v, nextIn);
+      if (nextIn === 0) queue.push(v);
+    }
+  }
+
+  return { ranks, backEdgeIds };
+}
+
+/**
+ * Topology-aware layout for nodes inside a Group Frame.
+ * - If internal edges exist (e.g., diamond 1->2, 1->3, 2->4, 3->4): places sequential layers
+ *   top-to-bottom and parallel siblings within the same layer horizontally side-by-side (centered),
+ *   returning crisp port overrides for internal edges.
+ * - If no internal edges exist: stacks parallel members neatly in a vertical column.
+ */
+export function layoutFrameSubgraph(
+  frame: CanvasFrame,
+  members: CanvasNode[],
+  allEdges: CanvasEdge[],
+): {
+  frame: CanvasFrame;
+  nodes: CanvasNode[];
+  edgePortOverrides: Map<string, { sourcePort: PortSide; targetPort: PortSide }>;
+} {
+  const edgePortOverrides = new Map<string, { sourcePort: PortSide; targetPort: PortSide }>();
+  if (members.length === 0) {
+    return { frame, nodes: [], edgePortOverrides };
+  }
+
+  const memberIds = new Set(members.map((m) => m.id));
+  const internalEdges = allEdges.filter(
+    (e) =>
+      e.sourceType === 'node' &&
+      e.targetType === 'node' &&
+      memberIds.has(e.sourceId) &&
+      memberIds.has(e.targetId) &&
+      e.sourceId !== e.targetId,
+  );
+
+  // Pure unlinked parallel group -> clean vertical stack
+  if (internalEdges.length === 0) {
+    const arranged = arrangeFrameMembers(frame, members, 'vertical');
+    return {
+      frame: { ...arranged.frame, collapsed: frame.collapsed },
+      nodes: arranged.nodes,
+      edgePortOverrides,
+    };
+  }
+
+  // Sort members deterministically by current top-to-bottom, left-to-right position
+  const sortedMembers = [...members].sort((a, b) => a.y - b.y || a.x - b.x);
+  const memberById = new Map(sortedMembers.map((m) => [m.id, m]));
+
+  const { ranks } = computeTopologicalRanks(
+    sortedMembers.map((m) => m.id),
+    internalEdges.map((e) => ({ id: e.id, source: e.sourceId, target: e.targetId })),
+  );
+
+  // Group into horizontal rows by rank (top-to-bottom stages, parallel siblings side-by-side)
+  const rowsMap = new Map<number, CanvasNode[]>();
+  for (const m of sortedMembers) {
+    const r = ranks.get(m.id) ?? 0;
+    if (!rowsMap.has(r)) rowsMap.set(r, []);
+    rowsMap.get(r)!.push(m);
+  }
+
+  const sortedRanks = Array.from(rowsMap.keys()).sort((a, b) => a - b);
+  const colGap = 44;
+  const rowGap = 62;
+
+  // Order siblings inside each row by average parent index to minimize crossings
+  const colIndexById = new Map<string, number>();
+  const parentsById = new Map<string, string[]>();
+  for (const e of internalEdges) {
+    const sr = ranks.get(e.sourceId) ?? 0;
+    const tr = ranks.get(e.targetId) ?? 0;
+    if (tr > sr) {
+      if (!parentsById.has(e.targetId)) parentsById.set(e.targetId, []);
+      parentsById.get(e.targetId)!.push(e.sourceId);
+    }
+  }
+
+  const orderedRows: CanvasNode[][] = [];
+  for (const r of sortedRanks) {
+    const row = [...rowsMap.get(r)!];
+    row.sort((a, b) => {
+      const pa = parentsById.get(a.id) ?? [];
+      const pb = parentsById.get(b.id) ?? [];
+      const avgA =
+        pa.length > 0
+          ? pa.reduce((s, id) => s + (colIndexById.get(id) ?? 0), 0) / pa.length
+          : a.x;
+      const avgB =
+        pb.length > 0
+          ? pb.reduce((s, id) => s + (colIndexById.get(id) ?? 0), 0) / pb.length
+          : b.x;
+      return avgA - avgB || a.x - b.x;
+    });
+    row.forEach((n, idx) => colIndexById.set(n.id, idx));
+    orderedRows.push(row);
+  }
+
+  const rowWidths = orderedRows.map(
+    (row) => row.reduce((sum, n) => sum + n.width, 0) + Math.max(0, row.length - 1) * colGap,
+  );
+  const maxRowWidth = Math.max(252, ...rowWidths);
+
+  const innerLeft = frame.x + FRAME_PADDING;
+  let cursorY = frame.y + FRAME_HEADER_HEIGHT + 16;
+  const placedNodes: CanvasNode[] = [];
+  const placedById = new Map<string, CanvasNode>();
+
+  orderedRows.forEach((row, rowIdx) => {
+    const rowW = rowWidths[rowIdx];
+    let cursorX = innerLeft + Math.round((maxRowWidth - rowW) / 2);
+    let maxRowH = 0;
+
+    for (const node of row) {
+      const placed: CanvasNode = {
+        ...node,
+        x: Math.round(cursorX),
+        y: Math.round(cursorY),
+        frameId: frame.id,
+      };
+      placedNodes.push(placed);
+      placedById.set(placed.id, placed);
+      cursorX += node.width + colGap;
+      maxRowH = Math.max(maxRowH, node.height);
+    }
+
+    cursorY += maxRowH + rowGap;
+  });
+
+  const frameWidth = Math.max(296, Math.round(maxRowWidth + FRAME_PADDING * 2));
+  const frameHeight = Math.max(
+    180,
+    Math.round(cursorY - rowGap - frame.y + FRAME_PADDING + 4),
+  );
+
+  // Assign crisp ports for internal edges:
+  // forward (rank_dst > rank_src) -> bottom -> top
+  // same-row -> right -> left (or left -> right)
+  // cycle back-edge (rank_dst < rank_src) -> right -> right
+  for (const e of internalEdges) {
+    const sr = ranks.get(e.sourceId) ?? 0;
+    const tr = ranks.get(e.targetId) ?? 0;
+    if (tr > sr) {
+      edgePortOverrides.set(e.id, { sourcePort: 'bottom', targetPort: 'top' });
+    } else if (tr === sr) {
+      const sn = placedById.get(e.sourceId) ?? memberById.get(e.sourceId);
+      const tn = placedById.get(e.targetId) ?? memberById.get(e.targetId);
+      if (sn && tn && tn.x >= sn.x) {
+        edgePortOverrides.set(e.id, { sourcePort: 'right', targetPort: 'left' });
+      } else {
+        edgePortOverrides.set(e.id, { sourcePort: 'left', targetPort: 'right' });
+      }
+    } else {
+      edgePortOverrides.set(e.id, { sourcePort: 'right', targetPort: 'right' });
+    }
+  }
+
+  return {
+    frame: {
+      ...frame,
+      width: frameWidth,
+      height: frameHeight,
+      collapsed: frame.collapsed,
+    },
+    nodes: placedNodes,
+    edgePortOverrides,
+  };
+}
+
+/**
  * Topological left-to-right stage layout that treats each Group Frame as a single
- * composite stage unit (arranging parallel cards vertically inside it) and lays out
- * standalone cards & frames cleanly by DAG depth.
+ * composite stage unit (using topology-aware top-to-bottom / parallel-horizontal
+ * subgraph layout when a frame has internal connections) and lays out standalone
+ * cards & frames cleanly by DAG depth.
  */
 export function autoLayoutCanvas(canvas: Canvas): Canvas {
-  // 1. First arrange members inside every frame
+  // 1. Layout members inside every frame (respecting internal edges!)
   const nextFramesMap = new Map<string, CanvasFrame>();
   const nextNodesMap = new Map<string, CanvasNode>();
+  const internalEdgePorts = new Map<string, { sourcePort: PortSide; targetPort: PortSide }>();
   for (const n of canvas.nodes) nextNodesMap.set(n.id, { ...n });
 
   for (const f of canvas.frames) {
     const members = canvas.nodes.filter((n) => n.frameId === f.id);
     if (members.length > 0) {
-      const arranged = arrangeFrameMembers(f, members, 'vertical');
-      nextFramesMap.set(f.id, { ...arranged.frame, collapsed: f.collapsed });
+      const arranged = layoutFrameSubgraph(f, members, canvas.edges);
+      nextFramesMap.set(f.id, arranged.frame);
       for (const m of arranged.nodes) nextNodesMap.set(m.id, m);
+      for (const [edgeId, ports] of arranged.edgePortOverrides) {
+        internalEdgePorts.set(edgeId, ports);
+      }
     } else {
       nextFramesMap.set(f.id, { ...f });
     }
@@ -318,32 +574,27 @@ export function autoLayoutCanvas(canvas: Canvas): Canvas {
   };
 
   const items: StageItem[] = [];
-  const itemByKey = new Map<string, StageItem>();
 
   for (const f of nextFramesMap.values()) {
     const rect = getEffectiveFrameRect(f);
-    const item: StageItem = {
+    items.push({
       key: `frame:${f.id}`,
       kind: 'frame',
       id: f.id,
       width: rect.width,
       height: rect.height,
-    };
-    items.push(item);
-    itemByKey.set(item.key, item);
+    });
   }
 
   for (const n of nextNodesMap.values()) {
     if (n.frameId && nextFramesMap.has(n.frameId)) continue;
-    const item: StageItem = {
+    items.push({
       key: `node:${n.id}`,
       kind: 'node',
       id: n.id,
       width: n.width,
       height: n.height,
-    };
-    items.push(item);
-    itemByKey.set(item.key, item);
+    });
   }
 
   const resolveStageKey = (type: EndpointType, id: string): string | null => {
@@ -358,56 +609,20 @@ export function autoLayoutCanvas(canvas: Canvas): Canvas {
     return `node:${n.id}`;
   };
 
-  // Build adjacency & in-degree for topological layering
-  const adj = new Map<string, Set<string>>();
-  const inDeg = new Map<string, number>();
-  for (const item of items) {
-    adj.set(item.key, new Set());
-    inDeg.set(item.key, 0);
-  }
-
+  const stageEdges: Array<{ id: string; source: string; target: string }> = [];
   for (const edge of canvas.edges) {
     const src = resolveStageKey(edge.sourceType, edge.sourceId);
     const dst = resolveStageKey(edge.targetType, edge.targetId);
     if (!src || !dst || src === dst) continue;
-    if (!adj.get(src)!.has(dst)) {
-      adj.get(src)!.add(dst);
-      inDeg.set(dst, (inDeg.get(dst) ?? 0) + 1);
-    }
+    stageEdges.push({ id: edge.id, source: src, target: dst });
   }
 
-  // Kahn's algorithm with longest-path rank assignment
-  const rank = new Map<string, number>();
-  const queue: string[] = [];
-  for (const item of items) {
-    rank.set(item.key, 0);
-    if ((inDeg.get(item.key) ?? 0) === 0) {
-      queue.push(item.key);
-    }
-  }
+  const { ranks: rank } = computeTopologicalRanks(
+    items.map((it) => it.key),
+    stageEdges,
+  );
 
-  const visited = new Set<string>();
-  let head = 0;
-  while (head < queue.length) {
-    const u = queue[head++];
-    visited.add(u);
-    const r = rank.get(u) ?? 0;
-    for (const v of adj.get(u) ?? []) {
-      rank.set(v, Math.max(rank.get(v) ?? 0, r + 1));
-      const nextIn = (inDeg.get(v) ?? 1) - 1;
-      inDeg.set(v, nextIn);
-      if (nextIn === 0) queue.push(v);
-    }
-  }
-
-  // Cycle fallback: place any unvisited items at next rank
-  for (const item of items) {
-    if (!visited.has(item.key)) {
-      rank.set(item.key, Math.max(0, rank.get(item.key) ?? 0));
-    }
-  }
-
-  // Group items by rank column
+  // Group items by rank column (left-to-right outer stages)
   const columns = new Map<number, StageItem[]>();
   for (const item of items) {
     const col = rank.get(item.key) ?? 0;
@@ -420,19 +635,26 @@ export function autoLayoutCanvas(canvas: Canvas): Canvas {
   const rowGap = 36;
   let currentX = 80;
 
-  for (const colRank of sortedRanks) {
+  // Vertically center columns relative to the tallest column
+  const colHeights = sortedRanks.map((colRank) => {
     const colItems = columns.get(colRank)!;
-    const totalHeight =
-      colItems.reduce((sum, it) => sum + it.height, 0) + Math.max(0, colItems.length - 1) * rowGap;
-    let currentY = Math.round(280 - totalHeight / 2);
-    if (currentY < 60) currentY = 60;
+    return (
+      colItems.reduce((sum, it) => sum + it.height, 0) + Math.max(0, colItems.length - 1) * rowGap
+    );
+  });
+  const maxColHeight = Math.max(240, ...colHeights);
+
+  sortedRanks.forEach((colRank, colIdx) => {
+    const colItems = columns.get(colRank)!;
+    const totalHeight = colHeights[colIdx];
+    let currentY = Math.round(60 + (maxColHeight - totalHeight) / 2);
     let maxColWidth = 0;
 
     for (const it of colItems) {
       if (it.kind === 'frame') {
         const frame = nextFramesMap.get(it.id)!;
-        const dx = currentX - frame.x;
-        const dy = currentY - frame.y;
+        const dx = Math.round(currentX - frame.x);
+        const dy = Math.round(currentY - frame.y);
         frame.x = Math.round(currentX);
         frame.y = Math.round(currentY);
         for (const n of nextNodesMap.values()) {
@@ -451,41 +673,48 @@ export function autoLayoutCanvas(canvas: Canvas): Canvas {
     }
 
     currentX += maxColWidth + colGap;
-  }
-
-  // Update edges to clean left->right ports where appropriate
-  const nextEdges = canvas.edges.map((e) => {
-    const srcRect = getEndpointRect(
-      {
-        ...canvas,
-        nodes: Array.from(nextNodesMap.values()),
-        frames: Array.from(nextFramesMap.values()),
-      },
-      e.sourceType,
-      e.sourceId,
-    );
-    const dstRect = getEndpointRect(
-      {
-        ...canvas,
-        nodes: Array.from(nextNodesMap.values()),
-        frames: Array.from(nextFramesMap.values()),
-      },
-      e.targetType,
-      e.targetId,
-    );
-    if (!srcRect || !dstRect) return e;
-    const srcCx = srcRect.x + srcRect.width / 2;
-    const dstCx = dstRect.x + dstRect.width / 2;
-    if (dstCx >= srcCx + 40) {
-      return { ...e, sourcePort: 'right' as PortSide, targetPort: 'left' as PortSide };
-    }
-    return e;
   });
 
-  return {
+  // Update edge ports: preserve internal frame subgraph ports, route outer edges cleanly
+  const laidOutCanvas: Canvas = {
     ...canvas,
     nodes: Array.from(nextNodesMap.values()),
     frames: Array.from(nextFramesMap.values()),
+  };
+  const endpointIdx = buildEndpointIndex(laidOutCanvas);
+
+  const nextEdges = canvas.edges.map((e) => {
+    const internalOverride = internalEdgePorts.get(e.id);
+    if (internalOverride) {
+      return {
+        ...e,
+        sourcePort: internalOverride.sourcePort,
+        targetPort: internalOverride.targetPort,
+      };
+    }
+
+    const srcRect = getEndpointRectIndexed(endpointIdx, e.sourceType, e.sourceId);
+    const dstRect = getEndpointRectIndexed(endpointIdx, e.targetType, e.targetId);
+    if (!srcRect || !dstRect) return e;
+    const srcCx = srcRect.x + srcRect.width / 2;
+    const dstCx = dstRect.x + dstRect.width / 2;
+    const srcCy = srcRect.y + srcRect.height / 2;
+    const dstCy = dstRect.y + dstRect.height / 2;
+
+    if (dstCx >= srcCx + 40) {
+      return { ...e, sourcePort: 'right' as PortSide, targetPort: 'left' as PortSide };
+    }
+    if (srcCx >= dstCx + 40) {
+      return { ...e, sourcePort: 'left' as PortSide, targetPort: 'right' as PortSide };
+    }
+    if (dstCy >= srcCy) {
+      return { ...e, sourcePort: 'bottom' as PortSide, targetPort: 'top' as PortSide };
+    }
+    return { ...e, sourcePort: 'top' as PortSide, targetPort: 'bottom' as PortSide };
+  });
+
+  return {
+    ...laidOutCanvas,
     edges: nextEdges,
     updatedAt: new Date().toISOString(),
   };
