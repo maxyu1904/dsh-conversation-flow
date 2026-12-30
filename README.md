@@ -66,13 +66,13 @@ conversation-flow/
 
 ```bash
 # 校验 SHA-256（可选）
-shasum -a 256 -c dsh-conversation-flow-0.2.0.tgz.sha256
+shasum -a 256 -c dsh-conversation-flow-0.2.1.tgz.sha256
 
 # 直接通过 Release URL 或本地 .tgz 路径安装（Web Profile）
-dsh plugin --profile web add https://github.com/maxyu1904/dsh-conversation-flow/releases/download/v0.2.0/dsh-conversation-flow-0.2.0.tgz
+dsh plugin --profile web add https://github.com/maxyu1904/dsh-conversation-flow/releases/download/v0.2.1/dsh-conversation-flow-0.2.1.tgz
 
 # 或安装到 Desktop Profile（需先退出 DeepSeek Harness Desktop，或在 Desktop「设置 → 插件」中选择本地 tgz 安装）
-dsh plugin --profile desktop add ./dsh-conversation-flow-0.2.0.tgz
+dsh plugin --profile desktop add ./dsh-conversation-flow-0.2.1.tgz
 ```
 
 ### 方式二：直接从 GitHub 仓库安装
