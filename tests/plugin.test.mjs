@@ -46,13 +46,24 @@ test('Host plugin registers DSH webServer routes, persists state, filters archiv
   await fs.writeFile(
     path.join(mockDshHome, 'storages', 'workspace.json'),
     JSON.stringify({
-      global: { workspaceIds: ['ws-1'], archivedSessionIds: ['sess-archived'] },
+      unit: { name: 'workspace', version: 3 },
+      global: { workspaceIds: ['ws-1', 'ws-v3'], archivedSessionIds: ['sess-archived'] },
       tables: {
         workspaces: {
           'ws-1': {
             title: 'Project A',
             path: '/Users/dev/project-a',
             sessionIds: ['sess-1', 'sess-2', 'sess-archived'],
+          },
+          'ws-v3': {
+            title: '',
+            defaultEnvironmentId: 'env-1',
+            sessionIds: [],
+          },
+        },
+        environments: {
+          'env-1': {
+            resources: [{ kind: 'directory', path: '/Users/dev/multi-folder-ws' }],
           },
         },
       },
@@ -237,8 +248,10 @@ test('Host plugin registers DSH webServer routes, persists state, filters archiv
   assert.equal(sess1Body.sessions.length, 2);
   assert.equal(sess1Body.sessions[0].id, 'sess-2');
   assert.equal(sess1Body.sessions[0].workspaceTitle, 'Project A');
-  assert.equal(sess1Body.workspaces.length, 1);
+  assert.equal(sess1Body.workspaces.length, 2);
   assert.equal(sess1Body.workspaces[0].title, 'Project A');
+  assert.equal(sess1Body.workspaces[1].title, 'multi-folder-ws');
+  assert.equal(sess1Body.workspaces[1].path, '/Users/dev/multi-folder-ws');
   assert.ok(sess1Body.archivedSessionIds.includes('sess-archived'));
   assert.ok(sess1Body.blankSessionIds.includes('sess-blank-vscode'));
   assert.ok(!sess1Body.sessions.some((s) => s.id === 'sess-archived'));

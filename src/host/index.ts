@@ -86,7 +86,17 @@ interface WorkspaceStorageFile {
         id?: string;
         path?: string;
         title?: string;
+        defaultEnvironmentId?: string;
         sessionIds?: unknown;
+      }
+    >;
+    environments?: Record<
+      string,
+      {
+        resources?: Array<{
+          kind?: string;
+          path?: string;
+        }>;
       }
     >;
   };
@@ -199,6 +209,7 @@ async function collectWorkspaceMetadata(
       : null;
 
     const wsTable = parsed?.tables?.workspaces;
+    const envTable = parsed?.tables?.environments;
     if (wsTable && typeof wsTable === 'object') {
       const orderedIds =
         activeWorkspaceIds && activeWorkspaceIds.length > 0
@@ -208,14 +219,23 @@ async function collectWorkspaceMetadata(
       for (const wsId of orderedIds) {
         const ws = wsTable[wsId];
         if (!ws) continue;
+        // DSH 0.3.x (v2) stores `ws.path` directly; DSH 0.4.0+ (v3) stores folder paths in `tables.environments[defaultEnvironmentId].resources`
+        let resolvedPath = ws.path;
+        if (!resolvedPath && ws.defaultEnvironmentId && envTable && typeof envTable === 'object') {
+          const env = envTable[ws.defaultEnvironmentId];
+          const firstDir = Array.isArray(env?.resources)
+            ? env.resources.find((r) => typeof r?.path === 'string' && r.path.trim())
+            : undefined;
+          resolvedPath = firstDir?.path;
+        }
         const wsTitle =
           ws.title?.trim() ||
-          (ws.path ? ws.path.replace(/[/\\]+$/, '').split(/[/\\]/).pop() : '') ||
+          (resolvedPath ? resolvedPath.replace(/[/\\]+$/, '').split(/[/\\]/).pop() : '') ||
           wsId;
         const entry: DshWorkspace = {
           id: wsId,
           title: wsTitle,
-          path: ws.path,
+          path: resolvedPath,
         };
         if (!workspaceMap.has(wsId)) {
           workspaceMap.set(wsId, entry);
